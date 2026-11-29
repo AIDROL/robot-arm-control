@@ -14,12 +14,13 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--folder", type=Path, required=True)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--speed", type=float, default=2.)
+parser.add_argument("--alignment-speed", type=float, help="Playback speed after the first detector sample")
 parser.add_argument("--fps", type=int, default=30)
 parser.add_argument("--start-seconds", type=float, default=0.)
 parser.add_argument("--end-seconds", type=float)
 parser.add_argument("--tail-hold", type=float, default=3.)
 args = parser.parse_args()
-if args.speed <= 0 or args.fps < 1 or args.tail_hold < 0:
+if args.speed <= 0 or (args.alignment_speed is not None and args.alignment_speed <= 0) or args.fps < 1 or args.tail_hold < 0:
     parser.error("speed/fps must be positive and tail-hold must be nonnegative")
 args.folder, args.output = args.folder.resolve(), args.output.resolve()
 if args.output.exists():
@@ -52,6 +53,16 @@ start = max(0., args.start_seconds)
 end = source.end if args.end_seconds is None else min(source.end, args.end_seconds)
 if start >= end:
     raise ValueError("Replay interval must have positive duration")
+split = end
+if args.alignment_speed is not None:
+    if not source.optical_times:
+        parser.error("--alignment-speed requires recorded detector measurements")
+    split = float(np.clip(source.optical_times[0], start, end))
+    alignment_speed = args.alignment_speed
+else:
+    alignment_speed = args.speed
+assembly_duration = (split - start) / args.speed
+movie_duration = assembly_duration + (end - split) / alignment_speed
 calibration, calibration_error = camera_calibration(args.folder, source.names)
 (args.output.parent / "camera-calibration.json").write_text(json.dumps(calibration, indent=2))
 open_stage(str(args.folder / "scene.usda"))
@@ -73,6 +84,15 @@ overview.CreateFocalLengthAttr(18.)
 set_camera_view(eye=np.array([1.4, -1.1, 1.7]), target=np.array([0., .28, .85]),
                 camera_prim_path=str(overview.GetPath()))
 calibration["overview"] = {"path": str(overview.GetPath()), "horizontal_aperture": 20.955, "focal_length": 18.}
+if source.fixed_fat:
+    from simulation.isaac.display_rendering import restore_ground, studio_lighting, surface_materials
+    from simulation.optical_device_visuals import upgrade_isaac_display
+    device_cameras = upgrade_isaac_display(stage, json.loads((args.folder / "configuration.json").read_text()))
+    if "splitter" in device_cameras:
+        calibration["splitter"] = {"path": device_cameras["splitter"], "horizontal_aperture": 20.955, "focal_length": 10.}
+    restore_ground(stage, ground_grid=True)
+    studio_lighting(stage)
+    surface_materials(stage, opaque_splitter_glass=True)
 products, annotators = {}, {}
 for name, descriptor in calibration.items():
     camera = UsdGeom.Camera.Define(stage, descriptor["path"])
@@ -134,7 +154,12 @@ def set_recorded_state(time_s):
             prim.GetAttribute("xformOp:orient").Set(Gf.Quatf(float(q[3]), Gf.Vec3f(*map(float, q[:3]))))
         measurement = source.measurement(time_s)
         if measurement is not None and measurement[1] != last_optical_label:
-            for curve, path in zip(ray_curves, measurement[2]["paths"]):
+            paths = measurement[2].get("paths", [])
+            for index, curve in enumerate(ray_curves):
+                path = paths[index] if index < len(paths) else None
+                if path is None:
+                    curve.GetVisibilityAttr().Set("invisible")
+                    continue
                 points = path["points_m"]
                 curve.GetPointsAttr().Set([Gf.Vec3f(*point) for point in points])
                 curve.CreateCurveVertexCountsAttr([len(points)])
@@ -157,7 +182,7 @@ def capture():
 set_recorded_state(start)
 for _ in range(8):
     rep.orchestrator.step(delta_time=0., pause_timeline=False, rt_subframes=1)
-count = int(np.ceil((end - start) / args.speed * args.fps)) + 1
+count = int(np.ceil(movie_duration * args.fps)) + 1
 tail_frames = round(args.tail_hold * args.fps)
 temporary = args.output.with_name(args.output.stem + ".partial.mp4")
 encoder_log = args.output.with_suffix(".encoder.log").open("w")
@@ -176,10 +201,14 @@ def digest(path):
 
 try:
     for frame in range(count):
-        t = min(start + frame * args.speed / args.fps, end)
+        movie_time = frame / args.fps
+        if movie_time < assembly_duration:
+            t, speed = start + movie_time * args.speed, args.speed
+        else:
+            t, speed = min(split + (movie_time - assembly_duration) * alignment_speed, end), alignment_speed
         set_recorded_state(t)
         images, depth = capture()
-        canvas = composer.compose(images, depth, t)
+        canvas = composer.compose(images, depth, t, speed)
         encoder.stdin.write(canvas.tobytes())
         measurement = source.measurement(t)
         if measurement:
@@ -210,7 +239,7 @@ finally:
         metadata = {"success": True, "scope": "synchronized replay presentation, not a new physics or optics validation",
             "source_folder": str(args.folder), "source_run_success": source.result["success"],
             "source_time_start_s": start, "source_time_end_s": end, "complete_experiment": start == 0. and end == source.end,
-            "source_speed": args.speed, "fps": args.fps, "width": 1920, "height": 1080,
+            "source_speed": args.speed, "alignment_speed": args.alignment_speed, "fps": args.fps, "width": 1920, "height": 1080,
             "rendered_frames": count, "tail_hold_frames": tail_frames, "total_frames": count + tail_frames,
             "duration_s": (count + tail_frames) / args.fps, "render_wall_seconds": time.monotonic() - started,
             "camera_views": list(annotators), "camera_side_calibration_max_error": calibration_error,

@@ -28,7 +28,11 @@ class RecordedExperiment:
         self.end = float(self.result["time_s"])
         if abs(self.end - self.times[-1]) > .1:
             raise ValueError("Recorded trajectory does not cover the experiment end")
-        final_snapshot = self.folder / "optics/released-1024/native-state.npz"
+        self.fixed_fat = self.result.get("mirror_mechanism") == "fixed_fat_v4"
+        sample = "released-1024"
+        if self.fixed_fat:
+            sample = "aligned-1024" if self.result.get("alignment_performed") else "as-placed"
+        final_snapshot = self.folder / "optics" / sample / "native-state.npz"
         if self.end > self.times[-1] + 1e-9 and final_snapshot.is_file():
             with np.load(final_snapshot) as final:
                 if final["body_names"].tolist() != self.names or abs(float(final["time_s"]) - self.end) > 1e-9:
@@ -36,14 +40,14 @@ class RecordedExperiment:
                 self.times = np.r_[self.times, self.end]
                 self.poses = np.concatenate([self.poses, final["body_poses"][None]], axis=0)
                 self.qpos = np.concatenate([self.qpos, final["qpos"][None]], axis=0)
-                self.phases.append("verified after tool return")
+                self.phases.append("final optical measurement" if self.fixed_fat else "verified after tool return")
         self.quaternions = Rotation.from_matrix(self.poses[:, :, :3, :3].reshape(-1, 3, 3)).as_quat().reshape(
             len(self.times), len(self.names), 4)
         self.optics = []
         for path in (self.folder / "optics").glob("*/measurement.json"):
             info = json.loads(path.read_text())
             self.optics.append((float(info["time_s"]), path.parent.name, info, path.parent))
-        self.optics.sort(key=lambda row: (row[0], row[1] == "released-1024", row[1]))
+        self.optics.sort(key=lambda row: (row[0], row[1] == sample, row[1]))
         self.optical_times = [row[0] for row in self.optics]
 
     def sample(self, time_s):
@@ -68,9 +72,13 @@ class RecordedExperiment:
 
 def camera_calibration(folder, body_names):
     """Compile source camera mounts only; no MuJoCo dynamics or rendering."""
+    folder = Path(folder)
+    archived = folder / "cameras.json"
+    if archived.is_file():
+        cameras = json.loads(archived.read_text())
+        return {name: {**item, "path": item["prim_path"]} for name, item in cameras.items()}, None
     import mujoco
     from simulation.mujoco.michelson_experiment import load_layout, make_scene
-    folder = Path(folder)
     config, targets = load_layout(folder / "configuration.json")
     model = make_scene(config, targets)
     data = mujoco.MjData(model)
@@ -130,6 +138,9 @@ class PresentationComposer:
             self.text(panel, "Measurements begin after all five modules are placed.", (25, 170), .46)
             return panel
         stamp, label, info, folder = measurement
+        if not (folder / "phase-00-detector16.png").is_file() and not info["valid"]:
+            self.text(panel, "No valid detector image for this sample", (25, 132), .63)
+            return panel
         if label not in self._detector_cache:
             raw = cv2.imread(str(folder / "phase-00-detector16.png"), cv2.IMREAD_UNCHANGED)
             if raw is None or raw.dtype != np.uint16:
@@ -153,19 +164,31 @@ class PresentationComposer:
         if measurement:
             info = measurement[2]
             self.text(panel, f"Visibility  {100*info['visibility']:7.3f}%", (20, 63), .85, (125, 240, 165))
-            tilt = np.linalg.norm(info["relative_tilt_from_pixels_rad"]) * 1e6
-            self.text(panel, f"Pixel wavefront tilt  {tilt:.2f} urad", (20, 94), .52)
+            if "relative_tilt_from_pixels_rad" in info:
+                tilt = np.linalg.norm(info["relative_tilt_from_pixels_rad"]) * 1e6
+                self.text(panel, f"Pixel wavefront tilt  {tilt:.2f} urad", (20, 94), .52)
             status = "POST-RETURN CHECK / 512 + 1024 grids" if measurement[1].startswith("released") else "FAT feedback measurements"
+            if getattr(self.experiment, "fixed_fat", False):
+                status = "FINAL CHECK / 768 + 1024 grids" if measurement[1].startswith("aligned") else "Fixed FAT detector feedback"
             self.text(panel, status, (20, 122), .48, (125, 225, 245))
         else:
             self.text(panel, "Waiting for assembled interferometer", (20, 67), .6)
-        angles = [float(joints[self.experiment.joint_indices[name + "_knob_joint"]]) for name in ("lower", "upper")]
-        self.text(panel, f"Measured knobs  lower {angles[0]:+.3f} / upper {angles[1]:+.3f} rad", (20, 153), .46)
+        if getattr(self.experiment, "fixed_fat", False):
+            names = [f"{mirror}_fat_{axis}" for mirror in ("lens_2", "mirror") for axis in ("yaw", "pitch")]
+            indices = self.experiment.joint_indices
+            if all(name in indices for name in names):
+                a, b, c, d = [1000. * joints[indices[name]] for name in names]
+                self.text(panel, f"Yaw/pitch (mrad): ref {a:+.2f}/{b:+.2f} | adj {c:+.2f}/{d:+.2f}", (20, 153), .46)
+        else:
+            angles = [float(joints[self.experiment.joint_indices[name + "_knob_joint"]]) for name in ("lower", "upper")]
+            self.text(panel, f"Measured knobs  lower {angles[0]:+.3f} / upper {angles[1]:+.3f} rad", (20, 153), .46)
         left, right, top, bottom = 48, 612, 185, 315
         cv2.rectangle(panel, (left, top), (right, bottom), (65, 72, 80), 1)
         threshold_y = bottom - round(.95 * (bottom - top))
         cv2.line(panel, (left, threshold_y), (right, threshold_y), (95, 100, 105), 1)
         self.text(panel, "95%", (left+5, threshold_y+16), .35, (150, 155, 160))
+        if not self.experiment.optical_times:
+            return panel
         start = self.experiment.optical_times[0]
         end = self.experiment.end
         points = []
@@ -184,14 +207,14 @@ class PresentationComposer:
         self.text(panel, f"{end:.0f}s", (right-40, 339), .40)
         return panel
 
-    def compose(self, frames, depth, time_s):
+    def compose(self, frames, depth, time_s, speed=None):
         _, _, phase, joints = self.experiment.sample(time_s)
         measurement = self.experiment.measurement(time_s)
         canvas = np.full((1080, 1920, 3), 18, np.uint8)
         canvas[:720, :1280] = cv2.resize(frames["overview"], (1280, 720), interpolation=cv2.INTER_AREA)
         cv2.rectangle(canvas, (0, 0), (1280, 62), (18, 21, 25), -1)
         self.text(canvas, "MICHELSON INTERFEROMETER EXPERIMENT", (20, 25), .72)
-        self.text(canvas, f"REPLAY  t={time_s:6.2f} / {self.experiment.end:.2f}s  |  {self.speed:g}x  |  {phase}", (20, 51), .54, (155, 210, 240))
+        self.text(canvas, f"REPLAY  t={time_s:6.2f} / {self.experiment.end:.2f}s  |  {self.speed if speed is None else speed:g}x  |  {phase}", (20, 51), .54, (155, 210, 240))
         cv2.rectangle(canvas, (0, 687), (1280, 720), (18, 21, 25), -1)
         self.text(canvas, "Recorded successful execution | camera views re-rendered from saved poses | detector measurements recorded", (17, 709), .43, (170, 180, 190))
         canvas[:360, 1280:] = self.camera(frames["global"], "GLOBAL CAMERA", "Continuous replay render / fixed overhead view")
@@ -204,7 +227,10 @@ class PresentationComposer:
             wrist[-112:-11, -191:-11] = inset
             self.text(wrist, "Depth 0.05-0.55m", (452, 271), .30)
         canvas[360:720, 1280:] = wrist
-        canvas[720:, 1280:] = self.camera(frames["side"], "FAT SIDE CAMERA", "Continuous replay render / tool-mounted view")
+        if "splitter" in frames:
+            canvas[720:, 1280:] = self.camera(frames["splitter"], "MBS1455-A BEAM SPLITTER", "Continuous replay render / component close-up")
+        elif "side" in frames:
+            canvas[720:, 1280:] = self.camera(frames["side"], "FAT SIDE CAMERA", "Continuous replay render / tool-mounted view")
         canvas[720:, :640] = self.optics_panel(time_s, measurement)
         canvas[720:, 640:1280] = self.metrics_panel(time_s, measurement, joints)
         return canvas

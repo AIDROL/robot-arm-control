@@ -70,16 +70,17 @@ def configure_vision_scene(spec: mujoco.MjSpec) -> None:
     except ImportError:
         from wrist_camera import add_camera
     add_camera(spec)
-    # Independent close-range RGB camera on the FAT, looking along tool +Y.
-    spec.body('fat').add_camera(name='fat_rgb', pos=[0, scene.FAT_HALF_SIZE[1], .020],
-                                xyaxes=[1, 0, 0, 0, 0, 1], fovy=70)
-    # Tool shafts near the FAT's bottom edge can reach the lower mount holes
-    # without the 90 mm housing entering the workbench. Keep housing dimensions.
-    for label, _, _ in scene.FAT_KEY_OFFSETS:
-        key = spec.geom(f'fat_{label}_key')
-        if key is not None:
-            key.pos[2] -= .025
-        spec.site(f'fat_{label}_key_tip').pos[2] -= .025
+    if spec.body('fat') is not None:
+        # Independent close-range RGB camera on the FAT, looking along tool +Y.
+        spec.body('fat').add_camera(name='fat_rgb', pos=[0, scene.FAT_HALF_SIZE[1], .020],
+                                    xyaxes=[1, 0, 0, 0, 0, 1], fovy=70)
+        # Tool shafts near the FAT's bottom edge can reach the lower mount holes
+        # without the 90 mm housing entering the workbench. Keep housing dimensions.
+        for label, _, _ in scene.FAT_KEY_OFFSETS:
+            key = spec.geom(f'fat_{label}_key')
+            if key is not None:
+                key.pos[2] -= .025
+            spec.site(f'fat_{label}_key_tip').pos[2] -= .025
     spec.visual.global_.offwidth = WIDTH
     spec.visual.global_.offheight = HEIGHT
     # 4K multisampling can be expensive; detection uses the native output pixels.

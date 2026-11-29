@@ -64,7 +64,10 @@ def observations(folder: Path, include_live=True):
             preview = json.loads(manifest.read_text())
             stamp = float(preview["time_s"])
             for stream in ("global", "wrist", "side"):
-                path = folder / "live" / preview["frames"][stream]
+                filename = preview["frames"].get(stream)
+                if filename is None:
+                    continue
+                path = folder / "live" / filename
                 if path.is_file():
                     streams[stream] = [(stamp, "live-" + stream, path)]
         except (OSError, KeyError, ValueError, TypeError):

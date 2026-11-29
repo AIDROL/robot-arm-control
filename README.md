@@ -4,28 +4,31 @@ This repository contains the robot control and simulation components of the AIDR
 
 The demonstration below reports simulation results. Real-world accuracy of the robot, gripper, cameras, mounts, and optical models requires calibration and physical validation.
 
+## Latest replay: assembly and fixed FAT alignment
+
+[![Watch the full Isaac Sim replay](docs/media/fixed-fat-michelson-replay.jpg)](docs/media/fixed-fat-michelson-replay.mp4?raw=true)
+
+[Play the full MP4](docs/media/fixed-fat-michelson-replay.mp4?raw=true). The video follows all five placements and the fixed FAT alignment from the same recorded Isaac Sim run. Assembly plays at 5× and alignment at 1×. The overhead camera, wrist RGB-D, and splitter close-up are rendered from the saved trajectory. The detector images and motor angles come from the run records.
+
+| Simulation measurement | Result |
+| --- | ---: |
+| Placement | 5/5, maximum planar error 0.83 mm |
+| Unintended contacts | 0 |
+| Interference visibility after assembly | 0.00016% |
+| Visibility after the first feedback correction | 98.22% |
+| Final visibility on 768 and 1024 grids | 100% on both, the model’s display ceiling |
+
+![Recorded detector phase scans before and after fixed FAT alignment](docs/media/fixed-fat-phase-scan.png)
+
+The xArm7 places all five components and parks. The two v4 fixed FAT units then adjust each mirror’s yaw and pitch from detector images. A bounded scan acquires the fringes, and the controller uses the spot centroid and relative fringe slope for feedback. In this run, two capture moves and four axis probes were followed by two feedback corrections.
+
+The experiment uses two AMM-1B mirror assemblies with integrated FAT motors and a standard MBS1455-A splitter on a PR-1S base, PH-75A holder, and OP-75 rod. The splitter uses an ideal 50:50 power ratio over 400–700 nm, at a simulated source wavelength of 632.8 nm. The replay gives the splitter prisms a glossy opaque preview so the carrier lid correctly occludes them from above while the side opening still shows the glass.
+
+The video and plot report simulated results for `fixed-fat-closed-20261129`. The run bundle is generated locally. Real motor response, camera calibration, and detector phase stepping require hardware validation.
+
 ## Physical xArm 7 bring-up
 
 The physical xArm 7 passed seven individual joint round trips and an unloaded Gripper G2 cycle. Ubuntu Ethernet setup, SDK commands, and the acceptance record are in the [hardware guide](hardware/README.md).
-
-## Latest demonstration: assembly and FAT alignment
-
-Starting with an empty experiment area, the robot places five components and picks up a FAT based on the new STEP model. Its camera uses an ArUco marker to align with the mirror mount. The tool then adjusts two axes through contact, guided by simulated detector feedback, before returning to its staging area for a final measurement.
-
-https://github.com/user-attachments/assets/9f2d193b-f4ac-44a1-89d8-9c4fe5396701
-
-The 53-second video runs at 5× speed and shows the overview, global camera, wrist RGB-D, FAT side view, and recorded detector measurements. [Open the backup MP4](docs/media/fat-cad-michelson-replay.mp4?raw=true).
-
-### Simulation results
-
-| Acceptance item | Result |
-| --- | --- |
-| Component placement | 5/5 completed; maximum planar error 1.345 mm |
-| FAT optical feedback | 12 adjustments; 0 unintended contacts |
-| FAT return error | 1.347 mm |
-| Interference visibility after tool return | 99.9959% on a 512 grid; 99.9958% on a 1024 grid |
-
-The video comes from local acceptance run `fat-cad-full-20261118-02`, a 250.21-second PhysX trajectory. Alignment uses an Isaac controller and a scalar optical model; the mirror mount is a simulated design matched to the new FAT CAD. **This run is stored locally and is not included in a repository clone.**
 
 ## Setup
 
@@ -49,10 +52,9 @@ For environment and migration background, see the [Isaac Sim handoff](docs/isaac
 Run all commands from the repository root. A new experiment requires an **output directory that does not already exist**, preserving any previous evidence:
 
 ```bash
-# Start with an empty experiment area: assemble, align, return the tool, and validate.
-# Choose a different directory if runs/fat-cad-full-new already exists.
-env -u PYTHONPATH .venv/bin/python scripts/fat_closed_loop.py run --assembly \
-  --folder runs/fat-cad-full-new
+# Assemble five components and align the mirrors from detector feedback.
+env -u PYTHONPATH .venv/bin/python scripts/fat_closed_loop.py run --fixed-fat \
+  --folder runs/fixed-fat-v4-demo
 ```
 
 Check progress and validate the completed evidence:
@@ -60,28 +62,33 @@ Check progress and validate the completed evidence:
 ```bash
 # Show the current phase and log location.
 env -u PYTHONPATH .venv/bin/python scripts/fat_closed_loop.py status \
-  --folder runs/fat-cad-full-new
+  --folder runs/fixed-fat-v4-demo
 
 # Check the evidence manifest and acceptance results after the run completes.
 env -u PYTHONPATH .venv/bin/python scripts/fat_closed_loop.py verify \
-  --folder runs/fat-cad-full-new
+  --folder runs/fixed-fat-v4-demo
 ```
 
 Open the Isaac 3D replay with ArUco detection and a wrist depth view:
 
 ```bash
 env -u PYTHONPATH .venv/bin/python scripts/fat_closed_loop.py replay \
-  --folder runs/fat-cad-full-new --camera overview --speed 4
+  --folder runs/fixed-fat-v4-demo --camera overview --speed 4
 ```
 
-Replace `overview` with `global`, `wrist`, or `fat` to choose the starting camera; cameras can also be changed in the replay window. Add `--wait` if the experiment is still running to wait for the run and evidence sealing to finish. Replay reads a saved trajectory and does not rerun the physics.
+Replace `overview` with `global`, `wrist`, `splitter`, `reference_mirror`, or `mirror` to choose the starting camera; cameras can also be changed in the replay window. Add `--wait` if the experiment is still running to wait for the run and evidence sealing to finish. Replay reads a saved trajectory and does not rerun the physics.
 
-If the local acceptance run is available, replace the directory above with `runs/fat-cad-full-20261118-02`. Trajectories, images, measurements, audit files, and `evidence-manifest.json` form the local evidence package. Keep the latest full run that passes `verify` as the current result.
+The evidence package includes the recorded trajectory, placements, ArUco and wrist captures, and `fixed-fat-alignment.json`. Detector measurements are saved under `optics/as-placed/`, `optics/aligned-768/`, and `optics/aligned-1024/`. The final checks require visibility of at least 95% on both grids.
+
+The two angular drives per mirror are a provisional model of the fixed FAT output. The physical screw pitch, backlash, cross-axis coupling, and motor calibration still need measurement. The detector model uses ideal phase stepping to estimate fringe slope and visibility.
+
+The simulated top markers use `DICT_4X4_50` with a 24 mm outer black square. For physical commissioning, record the actual marker dictionary, ID, side length, and transform from marker to part. Calibrate the camera and verify the marker plane or wrist depth before using image estimates for robot motion.
 
 ## Other experiments
 
 | Experiment | Description and entry point |
 | --- | --- |
+| Mobile FAT workflow | The earlier tool pickup and contact adjustment demo is available as a [historical replay](docs/media/fat-cad-michelson-replay.mp4?raw=true). Use `run --assembly` to reproduce it. |
 | Earlier Isaac workflow | Five-component assembly, FAT contact adjustment, and optical validation. The [validation report](docs/isaac-michelson-validation-2026-11-03.md) records the historical results. |
 | MuJoCo Michelson workflow | Vision-based assembly, contact adjustment, and optical feedback: `./.venv/bin/python -m simulation.michelson_experiment --output runs/michelson-live --view`. See the [workflow documentation](docs/michelson-full-process.md). |
 | MuJoCo FAT contact test | Standalone alignment on a preassembled mount: `./.venv/bin/python -m simulation.fat_mechanics --michelson --output runs/michelson-demo --view`. See the [FAT contact validation](docs/fat-contact-michelson.md). |

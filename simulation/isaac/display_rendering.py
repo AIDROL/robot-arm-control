@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 
 
-def configure(viewport, resolution=(1440, 810), stage=None, *, ground_grid=False):
+def configure(viewport, resolution=(1440, 810), stage=None, *, ground_grid=False, opaque_splitter_glass=False):
     import carb.settings
     import omni.replicator.core as rep
 
@@ -32,7 +32,7 @@ def configure(viewport, resolution=(1440, 810), stage=None, *, ground_grid=False
     if stage is not None:
         restore_ground(stage, ground_grid=ground_grid)
         studio_lighting(stage)
-        surface_materials(stage)
+        surface_materials(stage, opaque_splitter_glass=opaque_splitter_glass)
 
 
 
@@ -108,7 +108,7 @@ def studio_lighting(stage):
         xform.AddRotateXYZOp().Set(Gf.Vec3f(*rotation))
 
 
-def surface_materials(stage):
+def surface_materials(stage, *, opaque_splitter_glass=False):
     """Add display surfaces without replacing the physics-purpose bindings."""
     from pxr import Gf, Sdf, UsdGeom, UsdShade
 
@@ -126,8 +126,16 @@ def surface_materials(stage):
         ground = prim.GetCustomDataByKey("replay_ground_surface")
         roughness = .86 if ground else (.34 if max(color)-min(color) < .15 else .42)
         metallic = 0. if ground else .12
-        readable_screen = (prim.GetCustomDataByKey("source_geom_name") or "").endswith("_detector_screen")
-        key = color, roughness, metallic, readable_screen
+        source_name = prim.GetCustomDataByKey("source_geom_name") or ""
+        readable_screen = source_name.endswith("_detector_screen")
+        if opaque_splitter_glass and source_name.startswith("pinhole_standard_splitter_") and source_name.endswith("_glass"):
+            # The realtime translucent pass can draw the prisms over the lid.
+            # Use a glossy dielectric preview with normal depth occlusion.
+            geom.CreateDisplayOpacityAttr([1.])
+            roughness, metallic = .16, 0.
+        opacity = geom.GetDisplayOpacityAttr().Get()
+        alpha = float(opacity[0]) if opacity else 1.
+        key = color, roughness, metallic, readable_screen, alpha
         if key not in cache:
             material = UsdShade.Material.Define(stage, f"/World/DisplayMaterials/m{len(cache)}")
             shader = UsdShade.Shader.Define(stage, str(material.GetPath()) + "/Surface")
@@ -135,6 +143,8 @@ def surface_materials(stage):
             shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*color))
             shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(roughness)
             shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(metallic)
+            if alpha < 1.:
+                shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(alpha)
             if readable_screen:
                 # A neutral display fill makes the blank screen recognizable
                 # inside the carrier shadow. This is not measured irradiance.

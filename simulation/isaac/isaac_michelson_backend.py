@@ -20,6 +20,7 @@ from isaacsim.core.prims import Articulation, RigidPrim
 from isaacsim.sensors.camera import Camera
 from pxr import Gf, PhysxSchema, PhysicsSchemaTools, Sdf, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
+from simulation.mujoco.fixed_mirror import uses_fixed_fat
 from simulation.mujoco.michelson_experiment import load_layout, make_scene
 
 
@@ -48,6 +49,11 @@ class IsaacMechanics:
         if (config is None) != (targets is None):
             raise ValueError("config and targets must be supplied together")
         self.config, self.targets = load_layout() if config is None else (config, targets)
+        self.fixed_fat = uses_fixed_fat(self.config)
+        self.articulation_names = ("link_base",) if self.fixed_fat else ("link_base", "mirror", "fat")
+        if self.fixed_fat and self.config.get('fixed_fat_alignment') is not None:
+            from simulation.mujoco.fixed_mirror import MIRRORS
+            self.articulation_names += MIRRORS
         self.model = make_scene(self.config, self.targets)
         self.data = mujoco.MjData(self.model)
         mujoco.mj_kinematics(self.model, self.data)
@@ -62,7 +68,7 @@ class IsaacMechanics:
         self.link_owners, self.owner_transforms = {}, {}
         self.articulations, self.joint_handles = {}, {}
         self.sensors = {}
-        self.stiction_reference = {"lower_knob_joint": 0., "upper_knob_joint": 0.}
+        self.stiction_reference = {} if self.fixed_fat else {"lower_knob_joint": 0., "upper_knob_joint": 0.}
         self.last_commands = {}
         self.magnets = set()
         self.contacts = []
@@ -79,7 +85,7 @@ class IsaacMechanics:
         light = UsdLux.DomeLight.Define(self.stage, "/World/Lighting")
         light.CreateIntensityAttr(1000.)
         self.world.reset()
-        for name in ("link_base", "mirror", "fat"):
+        for name in self.articulation_names:
             path = self.body_paths[self.model.body(name).id]
             articulation = Articulation(path, name=name)
             articulation.initialize()
@@ -144,7 +150,10 @@ class IsaacMechanics:
         self._last_live_publish = 0.
         cameras = {"global": {"prim_path": "/World/GlobalCamera", "focal_length": 2.,
                               "horizontal_aperture": 2.0955}}
-        for label, name in (("wrist", "wrist_rgbd"), ("side", "fat_rgb")):
+        sensors = [("wrist", "wrist_rgbd")]
+        if not self.fixed_fat:
+            sensors.append(("side", "fat_rgb"))
+        for label, name in sensors:
             source = self.model.camera(name).id
             body = int(self.model.cam_bodyid[source])
             owner = self.link_owners[body]
@@ -224,7 +233,7 @@ class IsaacMechanics:
             path = f"/World/Bodies/{name}"
             self._new_body(path, T, total, com, np.maximum(eig, 1e-10), axes)
             self.body_paths[owner] = path
-        for name in ("link_base", "mirror", "fat"):
+        for name in self.articulation_names:
             prim = self.stage.GetPrimAtPath(self.body_paths[m.body(name).id])
             UsdPhysics.ArticulationRootAPI.Apply(prim)
             articulation = PhysxSchema.PhysxArticulationAPI.Apply(prim)
@@ -308,6 +317,8 @@ class IsaacMechanics:
             if m.geom_matid[i] >= 0 and m.geom(i).name != "floor":
                 rgba = m.mat_rgba[m.geom_matid[i]].copy()
             geom.CreateDisplayColorAttr([Gf.Vec3f(*map(float, rgba[:3]))])
+            if (m.geom(i).name or '').endswith('_glass'):
+                geom.CreateDisplayOpacityAttr([float(rgba[3])])
             # Contact decomposition is invisible; source visuals retain the STL.
             if m.geom_group[i] == 3 or rgba[3] == 0 or (cad_fat and m.geom(i).name in (
                 "fat_housing", "fat_lower_key", "fat_upper_key"
@@ -504,7 +515,8 @@ class IsaacMechanics:
         for name in self.magnets:
             body = self.model.body(name).id
             T = self.body_poses[body]
-            point = (T @ np.array([0., 0., -.108, 1.]))[:3]
+            base = self.model.geom(f"{name}_magnetic_base").pos
+            point = (T @ np.r_[base, 1.])[:3]
             self.rigid.apply_forces_and_torques_at_pos(forces=np.array([[0., 0., -30.]]),
                 positions=np.array([point]), indices=np.array([self.rigid_ids.index(body)]), is_global=True)
         for name, reference in self.stiction_reference.items():
@@ -691,7 +703,13 @@ class IsaacMechanics:
                 # A resting module's support plane is a calibration input,
                 # not simulator object truth. It avoids the severe depth /
                 # tilt ambiguity of a distant 24 mm monocular marker.
-                plane_z = .805 + .105 + .00017 if marker == 20 else .76 + .114 + .05235
+                if marker == 20:
+                    if self.fixed_fat:
+                        continue
+                    plane_z = .805 + .105 + .00017
+                else:
+                    component = self.config["components"][marker]["id"]
+                    plane_z = self.targets[component][2, 3] + .05235
                 world_corners = []
                 for u, v in pixels.reshape(4, 2):
                     ray = self.W_C[:3, :3] @ np.linalg.solve(self.K, [u, v, 1.])

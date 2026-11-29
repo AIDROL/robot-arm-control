@@ -21,7 +21,7 @@ parser.add_argument("--snapshot", type=Path)
 parser.add_argument("--fps", type=float, default=60., help="Display frame rate target")
 parser.add_argument("--freeze", action="store_true", help="Hold the recorded start pose for render diagnostics")
 parser.add_argument("--render-probe-dir", type=Path, help="Capture 30 frozen viewport frames and timing")
-parser.add_argument("--camera", choices=("overview", "global", "wrist", "fat", "laser", "detector"), default="overview")
+parser.add_argument("--camera", choices=("overview", "global", "wrist", "fat", "laser", "detector", "splitter", "reference_mirror", "mirror"), default="overview")
 parser.add_argument("--exit-after", type=float, default=0., help="Exit this many seconds after the end; 0 keeps the viewer open")
 args = parser.parse_args()
 if not all(math.isfinite(x) and x > 0 for x in (args.speed, args.fps)):
@@ -55,14 +55,17 @@ if not result_path.is_file():
     result_path = folder.parent / "result.json"  # HTTP toolkit stores result beside native/.
 result = json.loads(result_path.read_text())
 phases = trajectory["phase"].tolist()
-final_state = folder/"optics/released-1024/native-state.npz"
+fixed_fat = result.get("mirror_mechanism") == "fixed_fat_v4"
+alignment = result.get('alignment')
+sample_label = 'aligned-1024' if alignment else 'as-placed' if fixed_fat else 'released-1024'
+final_state = folder / 'optics' / sample_label / 'native-state.npz'
 if result["time_s"] > times[-1] + 1e-9 and final_state.is_file():
     with np.load(final_state) as final:
         if final["body_names"].tolist() != trajectory["body_names"].tolist() or abs(float(final["time_s"])-result["time_s"]) > 1e-9:
             raise ValueError("Final detector state does not match the recorded replay")
         times = np.r_[times, float(final["time_s"])]
         poses = np.concatenate([poses, final["body_poses"][None]], axis=0)
-        phases.append("verified after tool return")
+        phases.append("aligned detector measurement" if alignment else "as-placed optical measurement" if fixed_fat else "verified after tool return")
 elif result.get('scope') == 'assembly_only' and result['time_s'] > times[-1]:
     # Sampling can finish a fraction of a frame before the completion event.
     # Hold the last measured sample; never manufacture a new physical sample.
@@ -90,7 +93,7 @@ device_cameras = {}
 if result.get('scope') != 'assembly_only':
     from simulation.optical_device_visuals import upgrade_isaac_display
     device_cameras = upgrade_isaac_display(stage, json.loads((folder/"configuration.json").read_text()))
-configure(viewport, stage=stage, ground_grid=True)
+configure(viewport, stage=stage, ground_grid=True, opaque_splitter_glass=True)
 probe = ViewportProbe(args.render_probe_dir, viewport)
 camera_paths = {"overview": str(camera.GetPath()), "global": "/World/GlobalCamera", **device_cameras}
 calibration_path = folder / "cameras.json"
@@ -98,13 +101,17 @@ if not calibration_path.is_file():
     calibration_path = folder / "live/cameras.json"
 if calibration_path.is_file():
     calibrated = add_cameras(stage, json.loads(calibration_path.read_text()))
-    camera_paths.update(wrist=calibrated["wrist"], fat=calibrated["side"])
+    camera_paths["wrist"] = calibrated["wrist"]
+    if "side" in calibrated:
+        camera_paths["fat"] = calibrated["side"]
 elif (folder/"fat-side-000.json").is_file():
     sys.path.append(str(ROOT/".venv/lib/python3.11/site-packages"))
     from simulation.isaac.presentation_data import camera_calibration
     descriptors, _ = camera_calibration(folder, trajectory["body_names"].tolist())
     calibrated = add_cameras(stage, descriptors)
-    camera_paths.update(wrist=calibrated["wrist"], fat=calibrated["side"])
+    camera_paths["wrist"] = calibrated["wrist"]
+    if "side" in calibrated:
+        camera_paths["fat"] = calibrated["side"]
 if args.camera not in camera_paths:
     raise ValueError("This run has no recorded calibration for camera " + args.camera)
 viewport.set_active_camera(camera_paths[args.camera])
@@ -124,7 +131,7 @@ with window.frame:
         command_text = ui.Label("", word_wrap=True, height=130, style={"font_size":14})
         with ui.HStack(height=26):
             for label, path in camera_paths.items():
-                ui.Button(label.title(), clicked_fn=lambda path=path: viewport.set_active_camera(path))
+                ui.Button(label.replace('_', ' ').title(), clicked_fn=lambda path=path: viewport.set_active_camera(path))
         with ui.HStack(height=26):
             pause = ui.Button("Resume" if clock.paused else "Pause")
             def toggle_pause():
@@ -221,7 +228,25 @@ try:
         primitive = next((s for s in sync.timeline.get('steps',[]) if step and s['i']==step['i']), None)
         command_text.text = ('rosi/1.0 | plan_id: '+result.get('plan_id','legacy')+'\n'+json.dumps(primitive,indent=2)
                              if primitive else 'Before first ROSi step. Initial PROB / ROC and HTTP history are printed by replay_isaac.py.')
-        if not sync.timeline.get('steps'):
+        if fixed_fat:
+            protocol.text = 'Fixed FAT v4 | ' + ('recorded detector feedback' if alignment else 'recorded assembly and optical measurement')
+            command_text.text = f'Recorded phase: {phase}'
+            measurement = result.get('optics', {})
+            if t >= measurement.get('time_s', math.inf):
+                if measurement['valid']:
+                    command_text.text += f"\nAs-placed visibility: {measurement['visibility']:.2%}"
+                else:
+                    command_text.text += '\nOptical measurement: ' + measurement.get('reason', 'invalid signal')
+            if alignment:
+                readings = [row for row in alignment['history'] if row['time_s'] <= t]
+                if readings:
+                    reading = readings[-1]
+                    command_text.text += f"\nDetector ({reading['operation']}): {reading['visibility']:.4%}"
+                    for index in (0, 2):
+                        name = 'Reference' if index == 0 else 'Adjustable'
+                        yaw, pitch = reading['measured_rad'][index:index+2]
+                        command_text.text += f'\n{name} mirror yaw / pitch: {yaw*1000:+.3f} / {pitch*1000:+.3f} mrad'
+        elif not sync.timeline.get('steps'):
             protocol.text='Local FAT controller | native PhysX / camera / optical feedback (recorded)'
             recent=[e for e in sync.events if e['time_s']<=t]
             event=recent[-1] if recent else {}

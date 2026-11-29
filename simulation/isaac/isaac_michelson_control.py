@@ -56,8 +56,11 @@ class Experiment:
         self.socket_telemetry = []
         self.monitor_socket = False
         self.metrics = None
-        self.root_names = {self.m.body(n).id: n for n in ("link_base", "fat", "lens_1", "pinhole", "lens_2", "beam_splitter", "mirror")}
-        self.component_names = {"lens_1", "pinhole", "lens_2", "beam_splitter", "mirror"}
+        self.component_names = {item["id"] for item in self.sim.config["components"]}
+        roots = self.component_names | {"link_base"}
+        if not self.sim.fixed_fat:
+            roots.add("fat")
+        self.root_names = {self.m.body(name).id: name for name in roots}
         self.pads = {self.m.geom(f"{s}_finger_pad_{i}").id: s for s in ("left", "right") for i in (1, 2)}
         self.table = self.m.geom("workbench").id
         self.unsafe = []
@@ -167,15 +170,16 @@ class Experiment:
             self.max_fk_error = max(self.max_fk_error, float(error))
             if error > .0001:
                 raise RuntimeError(f"PHYSX_KINEMATIC_CALIBRATION_MISMATCH:{error}")
-            for axis, knob in (("pitch", "lower"), ("yaw", "upper")):
-                mirror = float(self.d.joint("mirror_" + axis).qpos[0])
-                screw = float(self.d.joint(knob + "_knob_joint").qpos[0])
-                residual = abs(mirror - .0016 * screw)
-                self.max_transmission_error = max(self.max_transmission_error, residual)
-                # Transport/contact impulses are a dynamic diagnostic. Optical
-                # measurements separately require a settled <=2 urad residual.
-                if residual > .002:
-                    raise RuntimeError("PHYSX_SCREW_LEVER_CONSTRAINT_MISMATCH:" + str(residual))
+            if not self.sim.fixed_fat:
+                for axis, knob in (("pitch", "lower"), ("yaw", "upper")):
+                    mirror = float(self.d.joint("mirror_" + axis).qpos[0])
+                    screw = float(self.d.joint(knob + "_knob_joint").qpos[0])
+                    residual = abs(mirror - .0016 * screw)
+                    self.max_transmission_error = max(self.max_transmission_error, residual)
+                    # Transport/contact impulses are a dynamic diagnostic. Optical
+                    # measurements separately require a settled <=2 urad residual.
+                    if residual > .002:
+                        raise RuntimeError("PHYSX_SCREW_LEVER_CONSTRAINT_MISMATCH:" + str(residual))
             self.trajectory.append((self.sim.time, self.phase, self.d.qpos.copy(),
                                     np.array(list(self.sim.body_poses.values())), self.command.copy()))
             if self.sim.time-self.last_checkpoint_time >= 10.:
@@ -259,6 +263,32 @@ class Experiment:
             self.tick()
         raise RuntimeError("STABLE_TABLE_SUPPORT_NOT_ESTABLISHED:" + name)
 
+    def release_fixed_detector(self):
+        """Unload the two finger drives independently before withdrawing."""
+        names = ('left_driver_joint', 'right_driver_joint')
+        initial = np.array([self.d.joint(name).qpos[0] for name in names])
+        tcp = self.sim.site_pose('pinch_center')
+        rotation = Rotation.from_matrix(tcp[:3, :3])
+        self.event('beam_splitter: release', opening_start_rad=initial.tolist())
+        self.sim.command(names, initial)
+        duration = .40
+        stable = 0
+        for i in range(round(1.5 / self.sim.dt)):
+            elapsed = i * self.sim.dt
+            if i % 5 == 0:
+                fraction, _ = progress(elapsed, duration)
+                self.servo(tcp[:3, 3], rotation, self.sim.dt * 5)
+                self.sim.command(names, initial * (1. - fraction))
+            self.tick()
+            if elapsed >= duration and not self.pads_on('beam_splitter') and self.force('beam_splitter', self.table) > .05:
+                stable += 1
+                if stable * self.sim.dt >= .08:
+                    self.grip_value = 0.
+                    return
+            else:
+                stable = 0
+        raise RuntimeError('FIXED_DETECTOR_RELEASE_DID_NOT_CLEAR')
+
     def placement(self, name, marker, grip_only=False):
         self.active = name
         self.metrics = {"max_lift_m": 0., "carrying_samples": 0, "bilateral_samples": 0,
@@ -269,9 +299,10 @@ class Experiment:
         # Staged modules have the documented 0 rad slot orientation. Position
         # comes from image PnP; the known supporting plane defines resting Z.
         pickup = observed[marker][:3, 3].copy()
-        pickup[2] = .874
-        grasp = pickup + [0., 0., .0381]
         target = self.sim.targets[name]
+        pickup[2] = target[2, 3]
+        grasp = pickup + [0., 0., .0381]
+        lift_clearance = .21 if self.sim.fixed_fat else .24
         yaw = Rotation.from_matrix(target[:3, :3]).as_euler("xyz")[2]
         placed_R = Rotation.from_euler("z", yaw) * DOWN
         from simulation.mujoco import wrist_camera
@@ -283,7 +314,10 @@ class Experiment:
         camera_position = pregrasp + DOWN.apply(wrist_camera.POSITION - [0., 0., .14])
         forward = DOWN.apply(wrist_camera.E_FROM_D[:3, 2])
         distance = float(forward @ (marker_world - camera_position))
-        pregrasp[2] += (wrist_camera.PREGRASP_DEPTH_M - distance) / -forward[2]
+        # The taller v4 support stack reduces the overhead reach margin. A
+        # 305 mm stand-off remains inside the wrist sensor depth range.
+        pregrasp_depth = .305 if self.sim.fixed_fat else wrist_camera.PREGRASP_DEPTH_M
+        pregrasp[2] += (pregrasp_depth - distance) / -forward[2]
         self.move(name + ": pregrasp", pregrasp, DOWN, 3., grip=0.)
         rgb, depth, K, W_C = self.sim.capture_sensor("wrist_rgbd", name + "-wrist", depth=True)
         fine, overlay = wrist_camera.refine(rgb, depth, K, W_C, coarse, marker, self.sim.time, STL)
@@ -295,30 +329,33 @@ class Experiment:
         grasp += np.asarray(fine["T_world_object"])[:3, 3] - pickup
         self.move(name + ": approach", grasp, DOWN, 2.)
         self.move(name + ": close", grasp, DOWN, 1.5, grip=120., wait=False)
-        self.move(name + ": lift", grasp + [0., 0., .24], DOWN, 3.)
+        self.move(name + ": lift", grasp + [0., 0., lift_clearance], DOWN, 3.)
         if grip_only:
             self.hold(.5)
-            settled = self.check_transmission()
+            settled = {} if self.sim.fixed_fat else self.check_transmission()
             fraction = self.metrics["bilateral_samples"] / max(1, self.metrics["carrying_samples"])
             report = {"id": name, "scope": "physical grip/lift gate only", **self.metrics,
                       "bilateral_fraction": fraction, "settled_screw_lever_error_rad": settled,
                       "success": bool(self.metrics["max_lift_m"] > .1 and fraction > .8)}
             self.placements.append(report)
             return report
-        self.move(name + ": transfer", target[:3, 3] + [0., 0., .2781], placed_R, 4.5)
+        self.move(name + ": transfer", target[:3, 3] + [0., 0., .0381 + lift_clearance], placed_R, 4.5)
         self.move(name + ": lower", target[:3, 3] + [0., 0., .0361], placed_R, 3., support_stop=True)
         self.seat(name, placed_R)
         self.sim.magnets.add(name)
         self.event("MAGNET_FORCE_ENABLED", component=name, downward_force_N=30.,
                    scope="contact-supported release attraction proxy, not a magnetic field model")
-        # Remove actuator squeeze preload before the opening ramp. The target
-        # uses measured robot joint angles, never object truth.
-        measured_grip = np.mean([float(self.d.joint(side + "_driver_joint").qpos[0])
-                                 for side in ("left", "right")])
-        self.grip_value = float(np.clip(measured_grip / .00333, 0., 255.))
-        self.sim.grip(self.grip_value)
-        self.move(name + ": release", self.sim.site_pose("pinch_center")[:3, 3], placed_R,
-                  1.5, grip=0., wait=False)
+        if self.sim.fixed_fat and name == 'beam_splitter':
+            self.release_fixed_detector()
+        else:
+            # Remove actuator squeeze preload before the opening ramp. The target
+            # uses measured robot joint angles, never object truth.
+            measured_grip = np.mean([float(self.d.joint(side + "_driver_joint").qpos[0])
+                                     for side in ("left", "right")])
+            self.grip_value = float(np.clip(measured_grip / .00333, 0., 255.))
+            self.sim.grip(self.grip_value)
+            self.move(name + ": release", self.sim.site_pose("pinch_center")[:3, 3], placed_R,
+                      1.5, grip=0., wait=False)
         self.move(name + ": retreat", target[:3, 3] + [0., 0., .25], placed_R, 2.5)
         self.hold(.3)
         actual = self.sim.body_poses[self.m.body(name).id]
@@ -384,7 +421,8 @@ class Experiment:
 
     def optical_sample(self, label, n=1024):
         from simulation.michelson_assembly_optics import ROLES, from_poses
-        self.await_optical_settling(label)
+        if not self.sim.fixed_fat:
+            self.await_optical_settling(label)
         poses = {role: self.sim.site_pose(name + "_optical_axis") for role, name in ROLES.items()}
         folder = self.sim.output / "optics" / label
         folder.mkdir(parents=True, exist_ok=False)
@@ -396,12 +434,63 @@ class Experiment:
             command_names=np.array(list(self.sim.last_commands)), commands=np.array(list(self.sim.last_commands.values())))
         observation, intensity = from_poses(poses, n=n, capture_folder=folder, config=self.sim.config)
         observation.update(time_s=self.sim.time, geometry_source="native PhysX rigid-body poses + fixed optical-plane calibration")
+        if self.sim.fixed_fat:
+            observation["alignment_performed"] = label != "as-placed" and self.sim.config.get("fixed_fat_alignment") is not None
         (folder / "measurement.json").write_text(json.dumps(observation, indent=2))
         (folder / "actual-optical-planes.json").write_text(json.dumps({r: T.tolist() for r, T in poses.items()}, indent=2))
         np.save(folder / "intensity-W-m2.npy", intensity)
         self.save()
         print("ISAAC_OPTICS", label, observation["valid"], observation["visibility"], flush=True)
         return observation
+
+    def align_fixed_fat(self, initial):
+        from simulation.isaac.fixed_fat_feedback import align_mirrors
+        from simulation.mujoco.fixed_mirror import joint_names
+
+        config = self.sim.config['fixed_fat_alignment']
+        names = joint_names()
+        qpos = [self.m.jnt_qposadr[self.m.joint(name).id] for name in names]
+        qvel = [self.m.jnt_dofadr[self.m.joint(name).id] for name in names]
+        history = []
+
+        def measure(target, operation, label=None, n=1024):
+            if label is None:
+                label = f'fixed-fat-{len(history):02d}'
+            self.event('FIXED_FAT_MOTOR_COMMAND', operation=operation, sample=label,
+                       mirror_targets_rad=dict(zip(names, target.tolist())))
+            self.sim.command(names, target)
+            stable = 0
+            for _ in range(round(2. / self.sim.dt)):
+                self.tick()
+                settled = (np.max(np.abs(self.d.qpos[qpos] - target)) <= 2.e-6
+                           and np.max(np.abs(self.d.qvel[qvel])) <= 1.e-5)
+                stable = stable + 1 if settled else 0
+                if stable * self.sim.dt >= .04:
+                    break
+            else:
+                raise RuntimeError('FIXED_FAT_MIRRORS_DID_NOT_SETTLE')
+            self.event('FIXED_FAT_DETECTOR_SAMPLE', sample=label)
+            observation = self.optical_sample(label, n=n)
+            history.append({'label': label, 'operation': operation, 'time_s': self.sim.time,
+                            'command_rad': target.tolist(), 'measured_rad': self.d.qpos[qpos].tolist(),
+                            'valid': observation['valid'], 'visibility': observation['visibility'],
+                            'centroid_m': observation.get('phase_mean_centroid_m'),
+                            'relative_tilt_rad': observation.get('relative_tilt_from_pixels_rad')})
+            return observation
+
+        target, stop_reason = align_mirrors(initial, measure, config['angle_limit_rad'],
+                                             config['accept_visibility'], min(self.feedback_action_limit, 12))
+        check = measure(target, 'verify', 'aligned-768', n=768)
+        final = measure(target, 'verify', 'aligned-1024')
+        passed = all(sample['valid'] and sample['visibility'] >= config['accept_visibility']
+                     and np.linalg.norm(sample['relative_tilt_from_pixels_rad']) <= 5.e-6
+                     for sample in (check, final))
+        report = {'success': passed, 'stop_reason': stop_reason, 'axis_names': names, 'history': history,
+                  'visibility_before': initial['visibility'], 'visibility_after': final['visibility'],
+                  'visibility_grid_check': check['visibility'],
+                  'feedback_source': 'quantized detector pixels: phase-mean spot centroid and fringe phase gradient'}
+        (self.sim.output / 'fixed-fat-alignment.json').write_text(json.dumps(report, indent=2))
+        return report
 
     def await_optical_settling(self, label):
         """Wait for a contact transient; never measure outside the 2 urad gate."""

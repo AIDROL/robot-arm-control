@@ -95,10 +95,12 @@ with window.frame:
         status = ui.Label("Starting preview cameras before robot motion...")
         phase_label = ui.Label("")
         ui.Label("Camera previews: camera_optics_monitor.py --folder <run>")
+        views = {"Overview": str(view.GetPath()), "Global": camera_paths["global"], "Wrist": camera_paths["wrist"]}
+        if "side" in camera_paths:
+            views["FAT"] = camera_paths["side"]
+        views.update({key.replace('_', ' ').title(): value for key, value in device_cameras.items()})
         with ui.HStack(height=26):
-            for label, path in {"Overview": str(view.GetPath()), "Global": camera_paths["global"],
-                                "Wrist": camera_paths["wrist"], "FAT": camera_paths["side"],
-                                **{key.title(): value for key, value in device_cameras.items()}}.items():
+            for label, path in views.items():
                 ui.Button(label, clicked_fn=lambda path=path: viewport.set_active_camera(path))
 
 buffer = DisplayBuffer()

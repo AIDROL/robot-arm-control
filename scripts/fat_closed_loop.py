@@ -1,4 +1,4 @@
-"""Run or replay the matching-CAD FAT simulation acceptance from a terminal."""
+"""Run, inspect, verify, or replay the Isaac Michelson experiment."""
 import argparse
 import hashlib
 import json
@@ -126,6 +126,46 @@ def verify(folder):
         if not path.is_relative_to(folder.resolve()) or digest(path)!=expected:
             raise ValueError('Evidence changed: '+relative)
     result=json.loads((folder/'result.json').read_text())
+    if result.get('mirror_mechanism') == 'fixed_fat_v4':
+        required = ('scene.usda', 'physx-trajectory.npz', 'physx-contacts.npz', 'cameras.json',
+                    'source/v4.json', 'source/v4_meshes.npz', 'optics/as-placed/measurement.json',
+                    'optics/as-placed/native-state.npz', 'optics/as-placed/actual-optical-planes.json')
+        placements = result.get('placements', [])
+        expected_components = {'lens_1', 'pinhole', 'lens_2', 'beam_splitter', 'mirror'}
+        if (not all(name in manifest for name in required) or not result.get('started_from_empty_area')
+                or len(placements) != len(expected_components)
+                or {p['id'] for p in placements if p.get('success')} != expected_components
+                or result.get('unsafe_contacts') or not isinstance(result.get('alignment_performed'), bool)
+                or 'fat' in result or result.get('stage') != 'full'):
+            raise ValueError('Incomplete fixed FAT assembly evidence')
+        measurement = json.loads((folder / 'optics/as-placed/measurement.json').read_text())
+        config = json.loads((folder / 'configuration.json').read_text())
+        if config.get('standard_optics_hardware') and (
+                not {'source/models.json', 'source/meshes.npz'}.issubset(manifest)
+                or any(measurement.get('beam_splitter_optics', {}).get(k) != v
+                       for k, v in config['beam_splitter_optics'].items())):
+            raise ValueError('Missing standard optics CAD or beam splitter calibration evidence')
+        if measurement != result.get('optics'):
+            raise ValueError('Fixed FAT measurement differs from the recorded result')
+        alignment_config = config.get('fixed_fat_alignment')
+        if result['alignment_performed'] != (alignment_config is not None):
+            raise ValueError('Fixed FAT result and configuration disagree')
+        if alignment_config is not None:
+            alignment = result['alignment']
+            required = ('fixed-fat-alignment.json', 'source/fixed_fat_feedback.py',
+                        'optics/aligned-768/native-state.npz', 'optics/aligned-1024/native-state.npz',
+                        'optics/aligned-768/measurement.json', 'optics/aligned-1024/measurement.json')
+            if (not all(name in manifest for name in required) or not alignment.get('success')
+                    or alignment != json.loads((folder / 'fixed-fat-alignment.json').read_text())
+                    or alignment['visibility_before'] != measurement['visibility']):
+                raise ValueError('Missing fixed FAT alignment evidence')
+            for grid, key in ((768, 'visibility_grid_check'), (1024, 'visibility_after')):
+                sample = json.loads((folder / f'optics/aligned-{grid}/measurement.json').read_text())
+                if (not sample['valid'] or sample['visibility'] < alignment_config['accept_visibility']
+                        or sample['visibility'] != alignment[key]
+                        or math.hypot(*sample['relative_tilt_from_pixels_rad']) > 5.e-6):
+                    raise ValueError('Fixed FAT optical verification did not pass')
+        return result
     fat=result.get('fat',{})
     if not result.get('success') or not fat.get('success'):
         raise ValueError('FAT closed-loop acceptance failed: '+str(result.get('failure','no successful FAT result')))
@@ -145,10 +185,11 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=('run','replay','verify','status'))
     parser.add_argument('--folder',type=Path,required=True,help='New run directory, or existing accepted evidence directory')
-    parser.add_argument('--assembly',action='store_true',help='Start from an empty experiment area and assemble all five modules first')
+    parser.add_argument('--assembly',action='store_true',help='Run the historical mobile FAT workflow from an empty experiment area')
+    parser.add_argument('--fixed-fat',action='store_true',help='Assemble five modules and align the v4 fixed FAT mirrors from detector feedback')
     parser.add_argument('--isaac-python',type=Path,default=Path(os.environ.get('ISAAC_SIM_PYTHON',str(Path.home()/'Documents/isaacsim/isaac-sim-standalone-5.1.0-linux-x86_64/python.sh'))))
     parser.add_argument('--backend-site-packages',type=Path,default=Path(os.environ.get('AIDROL_BACKEND_SITE_PACKAGES',str(ROOT/'.venv/lib/python3.11/site-packages'))))
-    parser.add_argument('--camera',choices=('overview','global','wrist','fat'),default='overview')
+    parser.add_argument('--camera',choices=('overview','global','wrist','fat','splitter','reference_mirror','mirror'),default='overview')
     parser.add_argument('--speed',type=float,default=1.)
     parser.add_argument('--start-seconds',type=float)
     parser.add_argument('--paused',action='store_true')
@@ -156,10 +197,18 @@ def main():
     parser.add_argument('--max-frames',type=int,default=0)
     parser.add_argument('--exit-after',type=float,default=0.)
     args=parser.parse_args();folder=args.folder.resolve()
+    if args.fixed_fat and (args.action != 'run' or args.assembly):
+        parser.error('--fixed-fat is a run mode and cannot be combined with --assembly')
     if args.action=='status':
         print(json.dumps(run_status(folder),ensure_ascii=False,indent=2));return 0
     if args.action=='verify':
-        result=verify(folder);print(json.dumps({'passed':True,'scope':result['scope'],'fat':result['fat']},ensure_ascii=False,indent=2));return 0
+        result = verify(folder)
+        key = 'optics' if result.get('mirror_mechanism') == 'fixed_fat_v4' else 'fat'
+        report = {'passed': True, 'scope': result['scope'], key: result[key]}
+        if 'alignment' in result:
+            report['alignment'] = result['alignment']
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
     env=dict(os.environ)
     for name in ('PYTHONPATH','ROS_DISTRO','CONDA_PREFIX','CONDA_DEFAULT_ENV'):env.pop(name,None)
     env['AIDROL_BACKEND_SITE_PACKAGES']=str(args.backend_site_packages)
@@ -167,9 +216,12 @@ def main():
         if folder.exists():parser.error('Output directory already exists; use a new directory to preserve evidence')
         folder.parent.mkdir(parents=True,exist_ok=True)
         log=folder.with_suffix('.log')
+        layout = 'michelson_fixed_fat.json' if args.fixed_fat else 'michelson_cad_fat.json'
         command=[str(args.isaac_python),str(BACKEND/'simulation/isaac/isaac_michelson.py'),
-                 '--config',str(BACKEND/'configs/optical_setups/michelson_cad_fat.json'),
-                 '--stage','full' if args.assembly else 'fat-bench','--output',str(folder)]
+                 '--config',str(BACKEND/'configs/optical_setups'/layout),
+                 '--stage','full' if (args.assembly or args.fixed_fat) else 'fat-bench','--output',str(folder)]
+        if args.fixed_fat:
+            command.extend(['--dt', '.004'])
         print('Executing native PhysX; log:',log,flush=True)
     else:
         if args.wait:
@@ -177,7 +229,7 @@ def main():
             except KeyboardInterrupt:
                 print('停止等待；原实验继续运行。',flush=True);return 130
         result=verify(folder)
-        print('Historical FAT simulation replay; no new physical acceptance.',result['scope'],flush=True)
+        print('Recorded Isaac simulation replay.', result['scope'], flush=True)
         directory=folder/'presentation'/uuid.uuid4().hex;directory.mkdir(parents=True)
         log=directory/'viewer.log'
         command=[str(args.isaac_python),str(BACKEND/'simulation/isaac/isaac_michelson_replay.py'),
@@ -211,8 +263,17 @@ def main():
         if not (folder/'result.json').is_file():raise ValueError('No native result; see '+str(log))
         seal(folder)
         result=verify(folder)
-        print('FAT simulation acceptance passed; post-return visibility:',
-              result['fat']['after_release']['visibility'],result['fat']['released_grid_check']['visibility'])
+        if result.get('mirror_mechanism') == 'fixed_fat_v4':
+            optics = result['optics']
+            if result['alignment_performed']:
+                print('Fixed FAT closed-loop alignment passed. Visibility before:', optics['visibility'],
+                      'after:', result['alignment']['visibility_after'])
+            else:
+                print('Fixed FAT assembly and measurement completed.',
+                      'Valid signal:', optics['valid'], 'As-placed visibility:', optics['visibility'])
+        else:
+            print('FAT simulation acceptance passed; post-return visibility:',
+                  result['fat']['after_release']['visibility'],result['fat']['released_grid_check']['visibility'])
     else:
         report=json.loads((directory/'viewer-performance.json').read_text())
         if report.get('error'):raise ValueError(report['error'])

@@ -60,7 +60,10 @@ def upgrade_isaac_display(stage, config):
             continue
         body.SetDisplayName(ROLE_LABELS[role]+' ('+name+')')
         geometry = device_geometry(role, config['detector_window_m'])
-        if not geometry:
+        mirror_camera = (config.get('mirror_mechanism') == 'fixed_fat_v4'
+                         and role in ('reference_mirror', 'adjustable_mirror'))
+        splitter_camera = config.get('standard_optics_hardware') and role == 'splitter'
+        if not geometry and not mirror_camera and not splitter_camera:
             continue
         existing = {p.GetCustomDataByKey('source_geom_name'): p for p in Usd.PrimRange(body)}
         old_face = existing.get(name+'_optical_face')
@@ -100,10 +103,14 @@ def upgrade_isaac_display(stage, config):
         camera.CreateClippingRangeAttr(Gf.Vec2f(.002, 10.))
         camera.CreateHorizontalApertureAttr(20.955)
         camera.CreateFocalLengthAttr(10.)
-        transform = Gf.Matrix4d(1.).SetLookAt(Gf.Vec3d(.05, .10, .07),
-                                            Gf.Vec3d(0., 0., -.02), Gf.Vec3d(0., 0., 1.)).GetInverse()
+        eye = (.19, -.17, .12) if mirror_camera else (.05, .10, .07)
+        target = (0., 0., -.02)
+        if splitter_camera:
+            eye, target = (.04, .13, -.008), (0., .004, -.0288)
+        transform = Gf.Matrix4d(1.).SetLookAt(Gf.Vec3d(*eye), Gf.Vec3d(*target), Gf.Vec3d(0., 0., 1.)).GetInverse()
         xform = UsdGeom.Xformable(camera)
         xform.ClearXformOpOrder()
         xform.AddTransformOp().Set(transform)
-        cameras['laser' if role == 'laser' else 'detector'] = str(camera.GetPath())
+        label = ('reference_mirror' if role == 'reference_mirror' else 'mirror') if mirror_camera else role
+        cameras[label] = str(camera.GetPath())
     return cameras

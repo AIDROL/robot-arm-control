@@ -31,6 +31,14 @@ if not 1 <= args.feedback_actions <= 60:
     parser.error("--feedback-actions must be between 1 and 60")
 if args.view_fps <= 0 or args.camera_fps <= 0 or args.preview_width < 160:
     parser.error("--view-fps and --camera-fps must be positive")
+from simulation.mujoco.fixed_mirror import ASSETS as FIXED_MIRROR_ASSETS, uses_fixed_fat
+
+requested_layout = json.loads(args.config.read_text())
+fixed_fat = uses_fixed_fat(requested_layout)
+standard_optics = fixed_fat and requested_layout.get('standard_optics_hardware')
+fixed_alignment = fixed_fat and requested_layout.get('fixed_fat_alignment') is not None
+if fixed_fat and (args.stage == 'fat-bench' or args.resume is not None):
+    parser.error('The fixed FAT layout supports fresh assembly runs only')
 args.output = args.output.resolve()
 args.output.mkdir(parents=True, exist_ok=False)
 sources = (("isaac_michelson.py", "isaac"), ("isaac_michelson_backend.py", "isaac"),
@@ -41,21 +49,37 @@ sources = (("isaac_michelson.py", "isaac"), ("isaac_michelson_backend.py", "isaa
            ("michelson_experiment.py", "mujoco"), ("fat_mechanics.py", "mujoco"),
            ("fat_cad_mechanics.py", "mujoco"),
            ("live_stream.py", "isaac"), ("isaac_michelson_live.py", "isaac"),
-           ("display_rendering.py", "isaac"), ("optical_device_visuals.py", ""))
+           ("display_rendering.py", "isaac"), ("optical_device_visuals.py", ""),
+           ("fixed_mirror.py", "mujoco"))
+if fixed_alignment:
+    sources += (("fixed_fat_feedback.py", "isaac"),)
+if standard_optics:
+    sources += (("standard_optics.py", "mujoco"),)
 (args.output / "source").mkdir()
 for name, backend in sources:
     (args.output / "source" / name).write_bytes((ROOT / "simulation" / backend / name).read_bytes())
-fat_assets = ROOT / "assets/fat"
-for name in ("fat_mobile_v1.step", "fat_mobile_v1.usd", "fat_mobile_v1.json", "fat_mobile_v1_geometry.json"):
+fat_assets = FIXED_MIRROR_ASSETS if fixed_fat else ROOT / "assets/fat"
+asset_names = ("v4.json", "v4_meshes.npz") if fixed_fat else (
+    "fat_mobile_v1.step", "fat_mobile_v1.usd", "fat_mobile_v1.json", "fat_mobile_v1_geometry.json")
+for name in asset_names:
     (args.output / "source" / name).write_bytes((fat_assets / name).read_bytes())
+standard_assets = {}
+if standard_optics:
+    for name in ('models.json', 'meshes.npz'):
+        data = (ROOT / 'assets/standard_optics' / name).read_bytes()
+        (args.output / 'source' / name).write_bytes(data)
+        standard_assets[name] = hashlib.sha256(data).hexdigest()
 (args.output / "configuration.json").write_bytes(args.config.read_bytes())
 (args.output / "provenance.json").write_text(json.dumps({
     "source_sha256": {name: hashlib.sha256((ROOT / "simulation" / backend / name).read_bytes()).hexdigest() for name, backend in sources},
     "fat_asset_sha256": {name: hashlib.sha256((fat_assets / name).read_bytes()).hexdigest()
-                         for name in ("fat_mobile_v1.step", "fat_mobile_v1.usd", "fat_mobile_v1.json", "fat_mobile_v1_geometry.json")},
+                         for name in asset_names},
+    "standard_optics_asset_sha256": standard_assets,
     "configuration_sha256": hashlib.sha256(args.config.read_bytes()).hexdigest(),
     "source_roles": "MuJoCo asset compiler / kinematics only; native PhysX dynamics, contacts, state and Isaac images",
-    "mechanics": "source geometry/inertia and finite-force drives; PhysX mimic screw-lever; passive elasto-plastic knob friction",
+    "mechanics": ("v4 fixed FAT CAD with four driven mirror axes" if fixed_alignment else
+                   "v4 fixed FAT CAD assemblies with passive optics" if fixed_fat else
+                   "source geometry/inertia and finite-force drives; PhysX mimic screw-lever; passive elasto-plastic knob friction"),
     "argv": sys.argv}, indent=2))
 
 from isaacsim import SimulationApp
@@ -74,6 +98,12 @@ result = {"success": False, "engine": "Isaac Sim 5.1 / PhysX", "stage": args.sta
           "started_from_empty_area": args.resume is None and args.stage != 'fat-bench',
           "scope": "stage-specific acceptance; only stage=full includes assembly, FAT and fresh post-return optics",
           "base_holding": "30 N contact-supported release attraction proxy, then ideal fixed joint at attained pose; no magnetic field simulation"}
+if fixed_fat:
+    result['mirror_mechanism'] = 'fixed_fat_v4'
+    result['scope'] = 'Fixed FAT assembly, stage-specific acceptance'
+    if args.stage == 'full':
+        result['scope'] = ('Five-component assembly followed by four-axis fixed FAT detector feedback'
+                           if fixed_alignment else 'Five-component assembly and as-placed optical measurement')
 started = time.monotonic()
 experiment = None
 live_process = None
@@ -166,10 +196,25 @@ try:
                 experiment.move("clear staging view", np.array([0., .15, 1.12]), DOWN, 3.)
         experiment.event("GRIP_GATE_COMPLETE" if args.stage == "grip" else "ASSEMBLY_GATE_COMPLETE", components=len(items))
         result["success"] = all(p["success"] for p in experiment.placements)
-        if args.stage == "full":
+        if args.stage == "full" and result["success"]:
             result["success"] = False
-            result["fat"] = experiment.fat()
-            result["success"] = result["fat"]["success"]
+            if fixed_fat:
+                experiment.event("AS_PLACED_OPTICAL_MEASUREMENT")
+                result["optics"] = experiment.optical_sample("as-placed", n=1024)
+                result["alignment_performed"] = False
+                if fixed_alignment:
+                    result['alignment'] = experiment.align_fixed_fat(result['optics'])
+                    result['alignment_performed'] = True
+                    result['success'] = result['alignment']['success']
+                    if not result['success']:
+                        result['failure'] = result['alignment']['stop_reason'] or 'FIXED_FAT_OPTICAL_ACCEPTANCE_FAILED'
+                    experiment.event('FIXED_FAT_ALIGNMENT_COMPLETE', passed=result['success'])
+                else:
+                    result["success"] = True
+                    experiment.event("ASSEMBLY_AND_MEASUREMENT_COMPLETE", optical_signal_valid=result["optics"]["valid"])
+            else:
+                result["fat"] = experiment.fat()
+                result["success"] = result["fat"]["success"]
 except KeyboardInterrupt:
     result["success"] = False
     result["failure"] = "INTERRUPTED"

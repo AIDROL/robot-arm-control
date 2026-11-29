@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 
 from . import line_assembly as scene
 from . import fat_mechanics as mechanics
+from .fixed_mirror import BODY_HEIGHT, MIRRORS, OPTICAL_CENTER, add_fixed_mirror, uses_fixed_fat
 from .housing_profile import STL
 from .selected_housing import add_mount_targets
 from .vision_pick_place import reserve_output_directory,run as place,require_pose
@@ -28,40 +29,71 @@ def load_layout(path=CONFIG):
     targets={}
     for item in config['components']:
         R=Rotation.from_euler('z',item['yaw_rad']).as_matrix()
-        T=np.eye(4);T[:3,:3]=R;T[:3,3]=np.array(item['optical_center_world_m'])-R@np.array([0,.004,-.014])
-        if abs(T[2,3]-scene.TABLE_Z-STL.body_height)>1e-6:raise ValueError('Post height mismatch')
+        is_fixed_mirror = uses_fixed_fat(config) and item['id'] in MIRRORS
+        offset = OPTICAL_CENTER if is_fixed_mirror else (0., .004, -.014)
+        if config.get('standard_optics_hardware') and item['role'] == 'splitter':
+            from .standard_optics import SPLITTER_OFFSET
+            offset = SPLITTER_OFFSET
+        T=np.eye(4);T[:3,:3]=R;T[:3,3]=np.array(item['optical_center_world_m'])-R@np.array(offset)
+        height = T[2,3]-scene.TABLE_Z
+        if is_fixed_mirror and not np.isclose(height, BODY_HEIGHT, atol=1e-6):
+            raise ValueError('Fixed FAT optical height must match its CAD support rod')
+        if not uses_fixed_fat(config) and abs(height-STL.body_height)>1e-6:
+            raise ValueError('Post height mismatch')
         if np.any(abs(T[:2,3]-[0,.13])>[.53,.47]):raise ValueError('Target outside supported table')
         targets[item['id']]=T
     return config,targets
 
 
 def make_scene(config,targets):
+    fixed = uses_fixed_fat(config)
+
     def configure(spec):
-        mechanics.modify(spec)
-        for label in ('lower','upper'):
-            mesh=spec.mesh(label+'_hex');vertices=np.array(mesh.uservert).reshape(-1,3)
-            vertices[:,1]*=config['driver_half_length_m']/.016;mesh.uservert=vertices.ravel()
-            spec.joint(label+'_motor_joint').range=[-20,20]
-            spec.actuator(label+'_motor').ctrlrange=[-20,20]
-            spec.joint(label+'_knob_joint').frictionloss=config['knob_frictionloss_Nm']
-        if config.get('fat_mechanical_profile') == 'cad_v1_matching_fixture':
-            from .fat_cad_mechanics import configure
-            configure(spec)
-        spec.body('fat').pos=[*config['fat_staging_xy_m'],.805]
+        if not fixed:
+            mechanics.modify(spec)
+            for label in ('lower','upper'):
+                mesh=spec.mesh(label+'_hex');vertices=np.array(mesh.uservert).reshape(-1,3)
+                vertices[:,1]*=config['driver_half_length_m']/.016;mesh.uservert=vertices.ravel()
+                spec.joint(label+'_motor_joint').range=[-20,20]
+                spec.actuator(label+'_motor').ctrlrange=[-20,20]
+                spec.joint(label+'_knob_joint').frictionloss=config['knob_frictionloss_Nm']
+            if config.get('fat_mechanical_profile') == 'cad_v1_matching_fixture':
+                from .fat_cad_mechanics import configure
+                configure(spec)
+            spec.body('fat').pos=[*config['fat_staging_xy_m'],.805]
         for index,item in enumerate(config['components']):
             name=item['id'];body=spec.body(name)
             staging = config.get('staging_poses', {}).get(name)
-            body.pos=[(-.3+.15*index),.50,.874] if staging is None else staging['position_m']
+            staging_z = targets[name][2,3] if fixed else .874
+            body.pos=[(-.3+.15*index),.50,staging_z] if staging is None else staging['position_m']
             body.quat=[1,0,0,0] if staging is None else staging['quaternion_wxyz']
-            if name!='mirror':add_mount_targets(spec,body,name)
+            standard = fixed and config.get('standard_optics_hardware') and name not in MIRRORS
+            if fixed and name in MIRRORS:
+                add_fixed_mirror(spec, body, name, config.get("fixed_fat_alignment"))
+            elif standard:
+                from .standard_optics import add_standard_module
+                add_standard_module(spec, body, name, item['role'], staging_z-scene.TABLE_Z)
+            elif name != 'mirror':
+                add_mount_targets(spec,body,name)
+            if fixed and name not in MIRRORS and not standard:
+                extension = staging_z - scene.TABLE_Z - STL.body_height
+                base = spec.geom(f'{name}_magnetic_base')
+                post = spec.geom(f'{name}_support_post')
+                base.pos[2] -= extension
+                post.pos[2] -= extension / 2
+                post.size[1] += extension / 2
+                post.mass *= post.size[1] / .024
+                spec.site(f'{name}_support_bottom').pos[2] -= extension
             if item['role'] in ('laser', 'detector'):
                 from simulation.optical_device_visuals import add_mjcf_device
                 add_mjcf_device(body, name, item['role'], config['detector_window_m'])
                 # Hide obsolete generic mirror-mount visuals; retain every
                 # collision shape and its original physical parameters.
-                for proxy in spec.body(name+'_internal_frame').geoms:
-                    proxy.rgba[3] = 0.
-            elif name!='mirror':
+                frame = spec.body(name+'_internal_frame')
+                if frame is not None:
+                    for proxy in frame.geoms:
+                        proxy.rgba[3] = 0.
+            elif name != 'mirror' and not standard and not (fixed and name in MIRRORS):
                 colors={'laser':[.3,.05,.05,1.],'splitter':[.3,.8,1.,.35],
                     'reference_mirror':[.8,.85,.9,1.],'detector':[.03,.03,.03,1.]}
                 body.add_geom(name=name+'_optical_face',type=mujoco.mjtGeom.mjGEOM_CYLINDER,
@@ -74,10 +106,11 @@ def make_scene(config,targets):
                 data=[0,0,0,0,0,0,1,0,0,0,1],solref=[.002,1],solimp=[.999,.9999,.0001,.5,2])
             marker=spec.geom('target_'+name);marker.pos[:2]=targets[name][:2,3]
             marker.quat=Rotation.from_matrix(targets[name][:3,:3]).as_quat()[[3,0,1,2]]
-        bias=Rotation.from_euler('xz',[.00035,-.0003])
-        spec.site('mirror_optical_axis').quat=(bias*Rotation.from_euler('x',-np.pi/2)).as_quat()[[3,0,1,2]]
-        spec.geom('mirror_disc').quat=(bias*Rotation.from_euler('x',np.pi/2)).as_quat()[[3,0,1,2]]
-    return scene.make_scene(randomize=False,include_fat=True,vision=True,mount_proxies=False,fat_key_proxies=False,
+        if not fixed:
+            bias=Rotation.from_euler('xz',[.00035,-.0003])
+            spec.site('mirror_optical_axis').quat=(bias*Rotation.from_euler('x',-np.pi/2)).as_quat()[[3,0,1,2]]
+            spec.geom('mirror_disc').quat=(bias*Rotation.from_euler('x',np.pi/2)).as_quat()[[3,0,1,2]]
+    return scene.make_scene(randomize=False,include_fat=not fixed,vision=True,mount_proxies=False,fat_key_proxies=False,
                             target_xs=tuple(targets[n][0,3] for n,_ in scene.COMPONENTS),spec_modifier=configure)
 
 
