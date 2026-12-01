@@ -6,9 +6,9 @@ The demonstration below reports simulation results. Real-world accuracy of the r
 
 ## Latest replay: assembly and fixed FAT alignment
 
-[![Watch the full Isaac Sim replay](docs/media/fixed-fat-michelson-replay.jpg)](docs/media/fixed-fat-michelson-replay.mp4?raw=true)
+https://github.com/user-attachments/assets/5f3dc832-1cb3-4535-929f-a1f73c66e750
 
-[Play the full MP4](docs/media/fixed-fat-michelson-replay.mp4?raw=true). The video follows all five placements and the fixed FAT alignment from the same recorded Isaac Sim run. Assembly plays at 5× and alignment at 1×. The overhead camera, wrist RGB-D, and splitter close-up are rendered from the saved trajectory. The detector images and motor angles come from the run records.
+The video follows all five placements and the fixed FAT alignment from the same recorded Isaac Sim run. Assembly plays at 5× and alignment at 1×. The overhead camera, wrist RGB-D, and splitter close-up are rendered from the saved trajectory. The detector images and motor angles come from the run records.
 
 | Simulation measurement | Result |
 | --- | ---: |
