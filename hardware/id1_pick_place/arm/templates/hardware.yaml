@@ -1,0 +1,104 @@
+robot:
+  unloaded:
+    verified: false
+    mass_kg: null
+    center_of_gravity_mm: null
+  loaded:
+    verified: false
+    mass_kg: null
+    center_of_gravity_mm: null
+  ip: null
+  tcp_offset_mm_deg: [0, 0, 0, 0, 0, 0]
+  tool_load_kg: null
+  tool_center_of_gravity_mm: null
+camera:
+  serial: null
+  calibration_file: calibration.yaml
+  width: 640
+  height: 480
+  fps: 30
+gripper:
+  tcp_to_pinch_mm: 0  # TCP is the grasp reference; physical offset remains unverified
+  open_mm: 75
+  close_mm: 4
+  speed_mm_s: 25
+  force: 25
+  held_mm: null  # 可选，按当前物体确定
+  tolerance_mm: 2
+  timeout_s: 5
+  verified_max_force: null
+  test_mode: empty
+grasp:
+  marker_to_pinch_mm: [0, 0, -20]
+  closing_direction: left_right
+  closing_axis_tcp: null
+  yaw_adjustment_deg: 0
+  symmetric_180: false
+vision:
+  marker_dictionary: DICT_4X4_50
+  marker_selection: auto_single
+  refine_yaw: true
+  observation_distance_mm: 350
+  center_depth: {minimum_m: 0.28, maximum_m: 1.0, minimum_pixels: 15, valid_fraction: 0.6}
+  center_depth_mad_mm: 3
+  center_depth_spread_mm: 5
+  coarse_limit_mm: 20
+  max_correction_mm: 5
+  max_corrections: 8
+  plane_tolerance_mm: 2
+  planar_tolerance_mm: 2
+  pixel_tolerance: 4
+  alignment_timeout_s: 45
+  max_tilt_deg: null
+trial_lift:
+  verification_mode: manual
+  enabled: true
+  height_mm: 30
+  held_tolerance_mm: 4
+  stationary_tolerance_mm: 5
+  slip_translation_mm: null
+  slip_rotation_deg: null
+placement:
+  height_mode: relative
+  z_offset_mm: -2
+  global_verification_enabled: false
+  candidate_xy_tolerance_mm: 3
+  candidate_yaw_tolerance_deg: 2
+motion:
+  approach_test_clearance_mm: null  # 现场确认的非接触高度
+  table_z_mm: null
+  observation_tcp_z_mm: 400
+  observation_reference_z_mm: null
+  observation_rpy_deg: null
+  transfer_tcp_z_mm: null
+  pregrasp_clearance_mm: null
+  retreat_clearance_mm: null
+  minimum_tcp_z_mm: null
+  workspace_min_mm: null
+  workspace_max_mm: null
+  corridor_min_mm: null
+  corridor_max_mm: null
+  joint_min_deg: null
+  joint_max_deg: null
+  tool_envelope_radius_mm: null
+  tool_envelope_offset_mm: null
+  carried_envelope_radius_mm: null
+  carried_envelope_offset_mm: null
+  contact_allowance_mm: 0
+  motion_test_delta_mm: null
+  speed_mm_s: null
+  acceleration_mm_s2: null
+  pregrasp_profile: candidate
+  pregrasp_profiles:
+    conservative: {observation_mm_s: 5, coarse_mm_s: 5, fine_mm_s: 5, transfer_mm_s: 5, alignment_acceleration_mm_s2: 20, transfer_acceleration_mm_s2: 20}
+    fast: {observation_mm_s: 25, coarse_mm_s: 25, fine_mm_s: 10, transfer_mm_s: 25, approach_mm_s: 10, trial_mm_s: 10, lift_mm_s: 25, alignment_acceleration_mm_s2: 20, transfer_acceleration_mm_s2: 20}
+    candidate: {observation_mm_s: 80, coarse_mm_s: 50, fine_mm_s: 20, transfer_mm_s: 80, approach_mm_s: 30, trial_mm_s: 30, lift_mm_s: 80, approach_acceleration_mm_s2: 100, lift_acceleration_mm_s2: 150, alignment_acceleration_mm_s2: 100, transfer_acceleration_mm_s2: 150}
+  approach_speed_mm_s: null
+  release_speed_mm_s: null
+safety:
+  arm_motion_enabled: false
+  gripper_motion_enabled: false
+  negative_release_offset_verified: false
+  paths_verified: false
+  stop_and_watchdog_verified: false
+  gripper_fixture_verified: false

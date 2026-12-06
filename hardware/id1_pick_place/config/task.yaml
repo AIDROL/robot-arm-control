@@ -1,0 +1,9 @@
+# Fill from the lab in a local copy. Base XY is the ArUco center projection.
+source:
+  x_mm: 300
+  y_mm: 200
+target:
+  x_mm: 400
+  y_mm: 100
+  yaw_deg: 90
+# Each XY requires x_mm and y_mm. The target also accepts yaw_deg.

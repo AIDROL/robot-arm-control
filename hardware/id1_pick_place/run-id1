@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+bundle_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+task_python=${ROBOT_ARM_PYTHON:-}
+if [[ -z "$task_python" && -r "$bundle_dir/config/local/python" ]]; then
+    IFS= read -r task_python < "$bundle_dir/config/local/python" || true
+fi
+task_python=${task_python:-python3}
+if ! command -v "$task_python" >/dev/null 2>&1; then
+    printf '无法找到抓放 Python：%s\n请用 ROBOT_ARM_PYTHON 指向已有抓放环境的 Python。\n' "$task_python" >&2
+    exit 1
+fi
+
+mvs_root=${MVCAM_SDK_PATH:-/opt/MVS}
+mvs_bindings="$mvs_root/Samples/64/Python/MvImport"
+mvs_runtime="$mvs_root/lib"
+if [[ -r "$mvs_bindings/MvCameraControl_class.py" && -r "$mvs_runtime/64/libMvCameraControl.so" ]]; then
+    export MVCAM_SDK_PATH="$mvs_root"
+    export MVCAM_COMMON_RUNENV="$mvs_runtime"
+    export MVCAM_GENICAM_CLPROTOCOL="$mvs_runtime/CLProtocol"
+    export LD_LIBRARY_PATH="$mvs_runtime/64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export PYTHONPATH="$mvs_bindings"
+else
+    unset PYTHONPATH
+fi
+
+exec "$task_python" "$bundle_dir/id1_task.py" "$@"

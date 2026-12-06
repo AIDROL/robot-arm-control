@@ -1,0 +1,8 @@
+# Synthetic task for dry-run only.
+source:
+  x_mm: 300
+  y_mm: 200
+target:
+  x_mm: 400
+  y_mm: 100
+  yaw_deg: 90

@@ -1,8 +1,20 @@
 # Robot Arm Control for Optical Experiments
 
-This repository contains the robot control and simulation components of the AIDROL optics project. Using an xArm7 model, it explores vision-based localization, optical component assembly, and closed-loop alignment with a fine alignment tool (FAT). Simulations use Isaac Sim and MuJoCo, with LightPipes for optical modeling.
+This repository contains the xArm 7 workflow for assembling a Michelson interferometer. Simulation uses Isaac Sim, MuJoCo, and LightPipes. The physical setup uses an overhead Hikrobot camera for coarse localization, a wrist D435 for refinement, and a G2 gripper.
 
-The demonstration below reports simulation results. Real-world accuracy of the robot, gripper, cameras, mounts, and optical models requires calibration and physical validation.
+| Workflow | Entry point | Evidence |
+| --- | --- | --- |
+| Physical ID 1 pick and place | [Hardware task guide](hardware/id1_pick_place/README.md) | Single-object grasp, 30 mm trial lift, and placement exercised on the bench |
+| Michelson assembly and fixed FAT alignment | [Isaac run and replay](#run-and-replay-the-latest-workflow) | Five simulated placements and closed-loop optical alignment |
+| Alternate physics backend | [MuJoCo Michelson workflow](docs/michelson-full-process.md) | Physical simulation, recorded trajectory, and optical measurements |
+
+## Sim-to-real milestones
+
+1. **Single tagged mount.** The ID 1 task establishes hardware grasp and transfer using measured camera calibration. The automated arm sequence and independent placement measurement are separate checks.
+2. **Multiple tagged mounts in a row.** Print mounts with distinct IDs. Record each marker-to-mount transform and use measured base-frame poses for the row slots. Validate each slot individually before running a sequence, then use an overhead capture to measure the final XY and yaw of every mount.
+3. **Michelson assembly and alignment.** Map the simulated component poses into the calibrated bench frame. Verify placement and retention of the source, splitter, mirrors, and detector, then commission the physical FAT axes and close the loop on measured detector images.
+
+The current hardware result covers the first milestone. The five-component assembly and fringe visibility below come from simulation.
 
 ## Latest replay: assembly and fixed FAT alignment
 
@@ -26,9 +38,7 @@ The experiment uses two AMM-1B mirror assemblies with integrated FAT motors and 
 
 The video and plot report simulated results for `fixed-fat-closed-20261129`. The run bundle is generated locally. Real motor response, camera calibration, and detector phase stepping require hardware validation.
 
-## Physical xArm 7 bring-up
-
-The physical xArm 7 passed seven individual joint round trips and an unloaded Gripper G2 cycle. Ubuntu Ethernet setup, SDK commands, and the acceptance record are in the [hardware guide](hardware/README.md).
+For the initial xArm 7 and G2 bench checks, see the [hardware bring-up guide](hardware/README.md).
 
 ## Setup
 
@@ -101,6 +111,7 @@ These entry points cover different scenes and validation scopes. For example, th
 
 | Path | Contents |
 | --- | --- |
+| `hardware/id1_pick_place/` | ID 1 task, calibrated camera interfaces, control, and offline tests |
 | `simulation/isaac/` | Isaac Sim physics, cameras, and replay |
 | `simulation/mujoco/` | MuJoCo backend; shared optics and experiment code lives in `simulation/` |
 | `scripts/` | Entry point for the latest FAT workflow, status, verification, and replay |
@@ -114,4 +125,4 @@ These entry points cover different scenes and validation scopes. For example, th
 - [Optical model](docs/lightpipes-integration.md) and [optical detector](docs/optical-detector.md): LightPipes propagation and measurements.
 - [Project coordination](docs/project-management.md): repository responsibilities and contribution workflow.
 
-The robot model is based on the [UFACTORY xArm7 in MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie/tree/main/ufactory_xarm7). The real gripper, robot parameters, and camera calibration remain to be verified when hardware is available.
+The robot model is based on the [UFACTORY xArm7 in MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie/tree/main/ufactory_xarm7).

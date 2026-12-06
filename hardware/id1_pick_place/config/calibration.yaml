@@ -1,0 +1,9 @@
+calibration_id: null
+calibration_status: unverified
+calibration_source: unmeasured
+controller_tcp_offset_mm_deg: [0, 0, 0, 0, 0, 0]
+hand_eye:
+  parent_frame: tcp
+  child_frame: color_optical_frame
+  translation_unit: m
+  T_tcp_from_camera: null

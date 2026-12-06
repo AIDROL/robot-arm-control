@@ -1,0 +1,37 @@
+# ID 1 监督抓放参数。长度为 mm，平移速度为 mm/s，角度为度。
+marker_id: 1
+source:
+  mode: hik  # hik 实时粗定位，manual 采用 manual_xy
+  manual_xy:
+    x_mm: 444.5
+    y_mm: -222.2
+target:
+  x_mm: 500.0
+  y_mm: -200.0
+  yaw_deg: 0.0
+grasp_yaw_adjustment_deg: 0.0  # 夹爪闭合轴相对标签 Y 轴的平面角
+
+motion_speed_limit_mm_s: 280.0  # 本任务的 TCP 平移速度上限
+combine_observation_motion: true
+clearance_transit_mm_s: 100.0
+profile:
+  observation_mm_s: 20.0
+  coarse_mm_s: 100.0
+  fine_mm_s: 30.0
+  transfer_mm_s: 280.0
+  approach_mm_s: 30.0
+  trial_mm_s: 30.0
+  lift_mm_s: 140.0
+  alignment_acceleration_mm_s2: 60.0
+  transfer_acceleration_mm_s2: 120.0
+  approach_acceleration_mm_s2: 30.0
+  lift_acceleration_mm_s2: 60.0
+wrist_speed_deg_s: 171.6
+wrist_acceleration_deg_s2: 45.0
+release_speed_mm_s: 5.0
+
+overhead:
+  camera_index: 0
+  exposures_us: [50000, 70000, 30000]
+  marker_plane_z_mm: 99.5
+  base_mounting_height_mm: 8.0

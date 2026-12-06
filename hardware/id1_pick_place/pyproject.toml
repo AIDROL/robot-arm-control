@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arm-hardware-test"
+version = "0.1.0"
+description = "Standalone AIDROL xArm7 and D435 commissioning tools"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26,<3",
+    "scipy>=1.11,<2",
+    "opencv-contrib-python>=4.8,<6",
+    "pydantic>=2,<3",
+    "PyYAML>=6,<7",
+]
+
+[project.optional-dependencies]
+hardware = ["xarm-python-sdk==1.18.4", "pyrealsense2>=2.55,<3"]
+test = ["pytest>=8,<10"]
+
+[project.scripts]
+arm-hardware-test = "arm.cli:main"
+
+[tool.setuptools]
+packages = ["arm"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+arm = ["templates/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
