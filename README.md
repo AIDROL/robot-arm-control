@@ -4,7 +4,9 @@ This project uses an xArm 7, a G2 gripper, an overhead Hikrobot camera, and a wr
 
 ## Project Demo
 
-[![Watch the Isaac replay of five-component assembly and fixed FAT alignment](docs/media/fixed-fat-michelson-replay.jpg)](docs/media/fixed-fat-michelson-replay.mp4?raw=true)
+https://github.com/user-attachments/assets/3afca19e-4936-44ed-b955-cf63ea71131b
+
+[Download the repository copy of the replay](docs/media/fixed-fat-michelson-replay.mp4?raw=true)
 
 The video shows the simulated robot picking and placing all five optical components, then using detector images to adjust both mirror mounts through their fixed FAT units. Assembly plays at 5× speed and optical alignment at normal speed.
 
