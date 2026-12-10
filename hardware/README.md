@@ -1,5 +1,5 @@
-# 实机接口
+# Hardware Interfaces
 
-日常实验用仓库根目录的 [Michelson sim2real 入口](../README.md)。[设备与现场标定交接](../docs/handoff.md)说明本机需要的文件和环境。
+Use the [Michelson sim-to-real entry point](../README.md) from the repository root for routine experiments. The [hardware and calibration handoff](../docs/handoff.md) lists the files and software required on the bench computer.
 
-[相机和控制器诊断](id1_pick_place/README.md)包含海康定位、腕部 D435、只读控制器状态以及单件验证。
+The [camera and controller diagnostics guide](id1_pick_place/README.md) covers overhead Hikrobot localization, wrist-mounted D435 measurements, read-only controller status, and single-component validation.
