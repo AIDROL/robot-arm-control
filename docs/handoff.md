@@ -32,7 +32,9 @@ Isaac 使用自己的 `python.sh`。默认查找 `~/Documents/isaacsim/isaac-sim
 
 ## 日常只改一份任务文件
 
-| [michelson.json](../configs/problems/michelson.json) 字段 | 修改内容 |
+Probe 文件位于 `configs/probe/`，每件器件的状态和设置保存在同一个 JSON 的 `markers` 内。命令行的 `--problem` 参数仍用于显式指定任意一份 Probe JSON，已有运行记录可按原格式回放。
+
+| [michelson.json](../configs/probe/michelson.json) 字段 | 修改内容 |
 | --- | --- |
 | `assembly_order` | 依次摆放的 ID，目前为 22、21、03 |
 | `markers.<ID>.target` | 标签最终的基座 XY，单位 mm，偏航角单位 ° |

@@ -12,7 +12,7 @@ from hardware.id1_pick_place.bench_handoff import assembly_order, read_json, ver
 
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_PROBLEM = ROOT / "configs/problems/michelson.json"
+DEFAULT_PROBLEM = ROOT / "configs/probe/michelson.json"
 HARDWARE = ROOT / "hardware/id1_pick_place/run-id1"
 ISAAC = ROOT / "simulation/isaac"
 

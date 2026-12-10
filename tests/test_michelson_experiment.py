@@ -27,7 +27,7 @@ class FullMichelsonTests(unittest.TestCase):
         return data
 
     def test_problem_drives_real_tasks_and_isaac_layout(self):
-        problem_path = Path(__file__).resolve().parents[1] / 'configs/problems/michelson.json'
+        problem_path = Path(__file__).resolve().parents[1] / 'configs/probe/michelson.json'
         problem = json.loads(problem_path.read_text())
         marker = problem['markers'].pop('22')
         marker['target'].update(x_mm=520., y_mm=10., yaw_deg=165.)
@@ -62,7 +62,7 @@ class FullMichelsonTests(unittest.TestCase):
             self.assertEqual(updated['bench_capture']['observations']['19']['xy_mm'], [380., 56.])
 
     def test_isaac_bench_matches_label_height_tool_and_grasp(self):
-        problem_path = Path(__file__).resolve().parents[1] / 'configs/problems/michelson.json'
+        problem_path = Path(__file__).resolve().parents[1] / 'configs/probe/michelson.json'
         problem = json.loads(problem_path.read_text())
         with TemporaryDirectory() as temporary:
             path = Path(temporary) / 'configuration.json'
@@ -98,7 +98,7 @@ class FullMichelsonTests(unittest.TestCase):
             np.testing.assert_allclose(grasp - marker, [0., 0., -.04])
 
     def test_splitter_marker_aligned_with_carrier_and_keeps_optical_heading(self):
-        problem_path = Path(__file__).resolve().parents[1] / 'configs/problems/michelson.json'
+        problem_path = Path(__file__).resolve().parents[1] / 'configs/probe/michelson.json'
         problem = json.loads(problem_path.read_text())
         config = isaac_capture_config(None, plan(site=problem), problem)
         with TemporaryDirectory() as temporary:

@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent
 SITE = ROOT / "config/site"
 LOCAL = ROOT / "config/local"
 CALIBRATION = LOCAL / "calibration-tcp172.yaml"
-MICHELSON_PROBLEM = ROOT.parents[1] / "configs/problems/michelson.json"
+MICHELSON_PROBLEM = ROOT.parents[1] / "configs/probe/michelson.json"
 
 
 class Source(Settings):
