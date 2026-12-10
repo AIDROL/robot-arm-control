@@ -4,7 +4,7 @@ import unittest
 import mujoco
 import numpy as np
 
-from simulation.selected_housing import add_housing, NOMINAL_MASS
+from simulation.mujoco.selected_housing import add_housing, NOMINAL_MASS
 
 
 class SelectedHousingTests(unittest.TestCase):

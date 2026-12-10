@@ -37,6 +37,24 @@ def rotation_error(first, second):
     return Rotation.from_matrix(first[:3, :3].T @ second[:3, :3]).magnitude()
 
 
+def cartesian_turn_waypoints(start, goal, *, preferred_yaw=None):
+    """Make the direction of a near-half-turn explicit to the robot controller."""
+    start_rotation = start[:3, :3]
+    delta = Rotation.from_matrix(start_rotation.T @ goal[:3, :3])
+    if (preferred_yaw is not None and abs(preferred_yaw) >= np.deg2rad(175.)
+            and delta.magnitude() >= np.deg2rad(175.)):
+        world_yaw = wrap_yaw(yaw_of(goal) - yaw_of(start))
+        if preferred_yaw * world_yaw < 0:
+            world_yaw -= np.copysign(2. * np.pi, world_yaw)
+        half_turn = Rotation.from_euler('z', .5 * world_yaw).as_matrix()
+        return [transform(half_turn @ start_rotation, .5 * (start[:3, 3] + goal[:3, 3])), goal]
+    if delta.magnitude() < np.deg2rad(179.):
+        return [goal]
+    midpoint = transform(start_rotation @ Rotation.from_rotvec(.5 * delta.as_rotvec()).as_matrix(),
+                         .5 * (start[:3, 3] + goal[:3, 3]))
+    return [midpoint, goal]
+
+
 def cartesian_timeout(distance_m, speed_m_s, minimum_s=20.):
     return max(minimum_s, 2. * distance_m / speed_m_s + 10.)
 
@@ -94,13 +112,13 @@ def yaw_of(pose):
     return wrap_yaw(np.arctan2(forward[1], forward[0]))
 
 
-def nominal_observation_pose(start, hand_eye, source_xy, distance):
+def nominal_observation_pose(start, hand_eye, source_xy, distance, *, yaw=0.):
     start = checked_transform(start)
     hand_eye = checked_transform(hand_eye)
     source = np.asarray(source_xy, dtype=float)
     if source.shape != (2,) or not np.isfinite(source).all() or not np.isfinite(distance) or distance <= 0:
         raise ArmError('INVALID_SOURCE_XY')
-    rotation = Rotation.from_rotvec([-np.pi, 0., 0.]).as_matrix()
+    rotation = Rotation.from_euler('xyz', [-np.pi, 0., yaw]).as_matrix()
     if (rotation @ hand_eye[:3,2])[2] >= -.1:
         raise ArmError('INVALID_VIEW_DIRECTION')
     offset = rotation @ (hand_eye[:3,3] + hand_eye[:3,2] * distance)

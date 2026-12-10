@@ -43,6 +43,12 @@ def annotate(rgba, labels):
 def component_labels(config, bindings):
     public = {b['backend']: b['id'] for b in bindings}
     result = {20: 'FAT / top'}
+    if config.get('bench_capture') is not None:
+        result = {}
+        for name, marker in config['bench_capture']['marker_ids'].items():
+            result[marker] = public.get(name, name)
+            result[marker + 10] = result[marker] + ' / side'
+        return result
     for marker, component in enumerate(config['components']):
         label = public.get(component['id'], component['id'])
         result[marker] = label

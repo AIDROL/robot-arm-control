@@ -102,14 +102,20 @@ def test_automatic_confirmation_modes_require_supervised_pick_place(argv):
     ('grasp_only', None),
     ('grasp_only', 'preview'),
     ('grasp_only', 'clearance_transit'),
+    ('grasp_only', 'refined_speed_limit'),
+    ('grasp_only', 'refined_persistent_speed_limit'),
+    ('grasp_only', 'refined_kinematic_limit'),
     ('grasp_only', 'declined'),
+    ('grasp_only', 'blank_input'),
+    ('grasp_only', 'eof'),
     ('grasp_only', 'pose_changed'),
     ('grasp_only', 'hold'),
     ('grasp_only', 'lift'),
 ])
-def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, mode, fault):
+def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, request, mode, fault):
     from contextlib import nullcontext
     from io import StringIO
+    import os
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -130,7 +136,43 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, mo
     })
     if fault == 'clearance_transit':
         cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'clearance_transit_mm_s': 40.})})
+    refined = fault in ('refined_speed_limit', 'refined_persistent_speed_limit', 'refined_kinematic_limit')
+    if refined:
+        cfg = cfg.model_copy(update={
+            'motion': cfg.motion.model_copy(update={
+                'clearance_transit_mm_s': 60., 'speed_mm_s': 60., 'combine_transfer_motion': True,
+            }),
+            'vision': cfg.vision.model_copy(update={'marker_selection': 'specified_id', 'marker_id': 22}),
+        })
     arm, camera = replay(cfg, object_pose=marker_pose([.31, .195, .06], np.deg2rad(32.3)))
+    checked_descent_speeds = []
+    if refined:
+        capture = camera.capture
+        pending = iter((False, True))
+
+        def capture_with_stale_first_observation(timeout):
+            if next(pending, False):
+                raise ArmError('STALE_FRAME')
+            return capture(timeout)
+
+        monkeypatch.setattr(camera, 'capture', capture_with_stale_first_observation)
+        sdk_position = arm.sdk.set_position
+        monkeypatch.setattr(arm.sdk, 'version_number', (2, 8, 2), raising=False)
+        monkeypatch.setattr(arm.sdk, 'only_check_result', 0, raising=False)
+
+        def set_position(*pose, only_check_type=0, **options):
+            if not only_check_type:
+                return sdk_position(*pose, **options)
+            if only_check_type == 1 and pose[2] < arm.sdk.pose[2] - 50.:
+                speed = options['speed']
+                checked_descent_speeds.append(speed)
+                if fault != 'refined_speed_limit' or speed > 40.:
+                    arm.sdk.only_check_result = 21 if fault == 'refined_kinematic_limit' else 24
+                    return 1
+            arm.sdk.only_check_result = 0
+            return 0
+
+        monkeypatch.setattr(arm.sdk, 'set_position', set_position)
     camera_events = []
     camera.start = lambda: camera_events.append('start')
     camera.stop = lambda: camera_events.append('stop')
@@ -155,16 +197,23 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, mo
         monkeypatch.setattr(cli.sys, 'stdin', StringIO('MOVE\n' * 6 + 'CONFIRM LIFTED\n' + 'MOVE\n' * 12))
         monkeypatch.setattr(cli.select, 'select', lambda readers, *_: (readers, [], []))
     elif mode == 'grasp_only':
-        answer = 'MOVE\n' if fault == 'declined' else 'GRASP\n'
+        response = {'declined': b'MOVE\nGRASP\n', 'blank_input': b' \r\nGRASP\r\n',
+                    'eof': b'GRASP'}.get(fault, b'GRASP\n')
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(write_fd, 'wb') as writer:
+            writer.write(response)
+        stdin = os.fdopen(read_fd, 'r')
+        request.addfinalizer(stdin.close)
+        monkeypatch.setattr(cli.sys, 'stdin', stdin)
+        if fault == 'pose_changed':
+            select_input = cli.select.select
 
-        def grasp_reply():
-            if fault == 'pose_changed':
+            def change_pose_then_select(*args):
+                monkeypatch.setattr(cli.select, 'select', select_input)
                 arm.sdk.pose[0] += 5.
-            return answer
+                return select_input(*args)
 
-        readline = Mock(side_effect=grasp_reply)
-        monkeypatch.setattr(cli.sys, 'stdin', SimpleNamespace(readline=readline))
-        monkeypatch.setattr(cli.select, 'select', lambda readers, *_: (readers, [], []))
+            monkeypatch.setattr(cli.select, 'select', change_pose_then_select)
     else:
         monkeypatch.setattr(cli.sys, 'stdin', SimpleNamespace(readline=lambda: pytest.fail('read stdin')))
         monkeypatch.setattr(cli.select, 'select', lambda *args: pytest.fail('waited for stdin'))
@@ -185,8 +234,13 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, mo
 
     monkeypatch.setattr(arm, 'move_pose', move)
     if fault == 'path':
-        def reject_path(*args):
-            raise ArmError('TCP_LIMIT')
+        original_place_path = cli.PickPlace._place_path
+
+        def reject_path(*args, **kwargs):
+            if arm.sdk.tcp_from_marker is not None:
+                raise ArmError('TCP_LIMIT')
+            return original_place_path(*args, **kwargs)
+
         monkeypatch.setattr(cli.PickPlace, '_place_path', reject_path)
 
     args = ['pick-place', '--supervised', '--authorize-arm', '--authorize-gripper', '--logs', str(tmp_path)]
@@ -194,12 +248,14 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, mo
         args.append('--auto-once')
     elif mode == 'grasp_only':
         args.append('--confirm-grasp-only')
+    if refined:
+        args.append('--planned-observation-yaw=0')
     if fault == 'preview':
         monkeypatch.setattr(camera, 'preview_rgb', lambda: None, raising=False)
         publisher = Mock(return_value=nullcontext())
         monkeypatch.setattr('arm.preview.publish', publisher)
         args.extend(['--preview-dir', str(tmp_path / 'preview')])
-    succeeds = fault in (None, 'camera_startup_retry', 'preview', 'clearance_transit')
+    succeeds = fault in (None, 'camera_startup_retry', 'preview', 'clearance_transit', 'blank_input', 'refined_speed_limit')
     assert cli.main(args) == (0 if succeeds else 1)
     if fault == 'preview':
         publisher.assert_called_once()
@@ -217,15 +273,32 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, mo
         assert ended['release_height']['speed_m_s'] == pytest.approx(.004)
         distance = ended['grasp_clearance']['actual_tcp_m'][2][3] - ended['grasp_approach']['actual_tcp_m'][2][3]
         assert distance == pytest.approx(cfg.motion.pregrasp_clearance_m)
+    if refined:
+        expected = {'refined_speed_limit': [60., 40.], 'refined_persistent_speed_limit': [60., 40., 20.],
+                    'refined_kinematic_limit': [60.]}
+        assert checked_descent_speeds == pytest.approx(expected[fault])
+        if succeeds:
+            ended = {row['stage']: row for row in events if row.get('event') == 'ended'}
+            assert ended['grasp_clearance']['speed_m_s'] == pytest.approx(.04)
+            assert ended['lower']['speed_m_s'] == pytest.approx(.06)
+            assert ended['release_height']['speed_m_s'] == pytest.approx(.004)
+            assert any(row.get('stage') == 'depth_measurement' and row.get('event') == 'sample' for row in events)
+            assert not any(row.get('stage') == 'align_rgb' for row in events)
+        else:
+            assert result['error_code'] == 'CONTROLLER_PREVIEW_REJECTED'
+            assert not result['object_gripped']
+            assert not any(row.get('stage') in {'grasp_clearance', 'close'} and row.get('event') == 'started'
+                           for row in events)
     if mode == 'grasp_only':
-        readline.assert_called_once_with()
         confirmations = [row for row in events if row.get('event') == 'grasp_confirmation']
-        assert len(confirmations) == 1
-        assert confirmations[0]['stage'] == 'grasp_approach'
-        assert confirmations[0]['approved'] is (fault != 'declined')
+        assert len(confirmations) == int(not refined or succeeds)
+        if confirmations:
+            assert confirmations[0]['stage'] == 'grasp_approach'
+            assert confirmations[0]['approved'] is (fault not in ('declined', 'eof'))
+            assert confirmations[0]['input_status'] == {'declined': 'unexpected_input', 'eof': 'input_closed'}.get(fault, 'approved')
         assert result['confirmation_mode'] == 'grasp_only'
-        if fault in ('declined', 'pose_changed'):
-            assert result['error_code'] == ('MOTION_UNAUTHORIZED' if fault == 'declined' else 'START_POSE_CHANGED')
+        if fault in ('declined', 'eof', 'pose_changed'):
+            assert result['error_code'] == ('START_POSE_CHANGED' if fault == 'pose_changed' else 'MOTION_UNAUTHORIZED')
             assert not any(row.get('stage') == 'close' for row in events)
             assert arm.sdk.pose[2] == pytest.approx(400.)
     if mode == 'auto_once':

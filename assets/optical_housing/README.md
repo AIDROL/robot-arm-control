@@ -21,6 +21,4 @@
 
 `simulation.stl_preview` 默认加载本资产并添加标记及接口参考点；`--bare` 查看原网格。预览器只做外观和接口几何验证，未启用空心碰撞分块或验证夹爪抓取，预览器本身不执行抓放。
 
-实际接触验证已另设入口 `./.venv/bin/python -m simulation.housing_grasp --view`，使用 `selected_housing.py` 的分块碰撞结构。单件夹住凹槽、抬起、搬运、松开并稳定支撑的任务已通过，见 [物理夹持验证](../../docs/housing-grasp.md)；视觉/FAT 完整实验现已接入该资产及其碰撞结构，见 [STL 集成记录](../../docs/stl-integration.md)。
-
-完整实验最终将外壳绕世界 Z 转 +90°：局部通光轴 Y 沿世界 X 排列方向，局部夹持面 ±X 最终朝世界 ±Y，侧面标记/调节接口朝世界 +X。原 STL 本身和上述局部坐标不变。
+夹持和碰撞模型由 `simulation/mujoco/selected_housing.py` 加载，由 Isaac 桌面抓放流程验证。运行方法见 [项目交接](../../docs/handoff.md)。

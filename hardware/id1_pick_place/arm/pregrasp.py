@@ -35,12 +35,14 @@ def select_target(arm, config, observation, sample):
     return horizontal, target
 
 
-def rotate_target(arm, config, target, emit, monitor, *, manual=False, confirm=None):
+def rotate_target(arm, config, target, emit, monitor, *, manual=False, confirm=None, flipped=None):
     options = [target.pregrasp_tcp]
     if config.grasp.symmetric_180:
-        flipped = target.pregrasp_tcp.copy()
-        flipped[:3, :2] *= -1
-        options.append(flipped)
+        alternate = target.pregrasp_tcp.copy()
+        alternate[:3, :2] *= -1
+        options.append(alternate)
+        if flipped is not None:
+            options = [options[int(flipped)]]
     settled, chosen = arm.rotate_j7(options, emit, monitor, manual=manual, confirm=confirm)
     grasp = target.grasp_tcp.copy()
     grasp[:3, :3] = chosen[:3, :3]
@@ -86,12 +88,12 @@ def _visible(frame, detection, camera, delta, depth):
 
 
 def align_rgb(sample, hand_eye, observe, move, clock, canceled, emit, *, distance=.35,
-              tolerance_px=4., max_corrections=8, region_m=.2, timeout=180.,
+              tolerance_px=4., max_corrections=8, region_m=.2, timeout=180., observation_yaw=0.,
               bands=((30., .8, 50.), (10., .8, 25.), (0., .7, 8.))):
     reference = sample[0].copy()
     if abs(reference[2,3] - OBSERVATION_TCP_Z_M) > .001:
         raise ArmError('OBSERVATION_HEIGHT_MISMATCH')
-    vertical = transform(Rotation.from_rotvec([-np.pi, 0., 0.]).as_matrix())
+    vertical = transform(Rotation.from_euler('xyz', [-np.pi, 0., observation_yaw]).as_matrix())
     if rotation_error(reference, vertical) > np.deg2rad(.5):
         raise ArmError('OBSERVATION_ORIENTATION_MISMATCH')
     deadline = clock() + timeout

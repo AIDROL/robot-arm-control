@@ -29,6 +29,14 @@ if not all(math.isfinite(x) and x > 0 for x in (args.speed, args.fps)):
 if not math.isfinite(args.exit_after) or args.exit_after < 0:
     parser.error("--exit-after must be finite and nonnegative")
 folder = args.folder.resolve()
+for name in ('physx-trajectory.npz', 'scene.usda'):
+    if not (folder / name).is_file():
+        parser.error(f'Missing {name} in {folder}. Choose a run that saved its trajectory and scene.')
+result_path = folder / 'result.json'
+if not result_path.is_file():
+    result_path = folder.parent / 'result.json'  # HTTP toolkit stores result beside native/.
+if not result_path.is_file():
+    parser.error(f'Missing result.json for {folder}. Wait for the simulation to finish.')
 from isaacsim import SimulationApp
 app = SimulationApp({"headless": False, "renderer": "RaytracedLighting", "anti_aliasing": 2,
                      "width": 1440, "height": 810})
@@ -50,9 +58,6 @@ trajectory = np.load(folder / "physx-trajectory.npz")
 times, poses = trajectory["time_s"], trajectory["body_poses"]
 if len(times) < 2 or np.any(np.diff(times) <= 0):
     raise ValueError("Replay requires a monotonic recorded trajectory")
-result_path = folder / "result.json"
-if not result_path.is_file():
-    result_path = folder.parent / "result.json"  # HTTP toolkit stores result beside native/.
 result = json.loads(result_path.read_text())
 phases = trajectory["phase"].tolist()
 fixed_fat = result.get("mirror_mechanism") == "fixed_fat_v4"
@@ -123,7 +128,8 @@ window = ui.Window("Recorded PhysX trajectory / ROSi", width=700, height=410)
 with window.frame:
     with ui.VStack(spacing=5):
         ui.Label("RECORDED PHYSX - display only; no new control jobs")
-        ui.Label("Source: " + ("verified toolkit assembly" if result.get('scope') == 'assembly_only' else
+        ui.Label("Source: " + ("measured bench staging" if result.get('bench_capture') is not None else
+                 "verified toolkit assembly" if result.get('scope') == 'assembly_only' else
                  "preassembled matching virtual FAT fixture" if result.get('stage') == 'fat-bench' else
                  "empty-area execution" if result.get("started_from_empty_area") else "explicit development resume"))
         status = ui.Label("")

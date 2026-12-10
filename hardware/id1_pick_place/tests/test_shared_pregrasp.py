@@ -28,6 +28,39 @@ def test_pick_opens_gripper_before_observation_motion():
     assert commands.index('set_gripper_g2_position') < commands.index('set_position')
 
 
+def test_observation_preflight_reports_rejected_sample_without_starting_motion(monkeypatch):
+    from arm.config import offline_config
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+    from arm.xarm import sdk_pose
+
+    cfg = offline_config()
+    arm, camera = replay(cfg)
+    arm.supervised = True
+    start = transform(cfg.motion.observation_rotation, [.550, 0., .263])
+    arm.sdk.pose = sdk_pose(start)
+    events = []
+    original_ik = arm.sdk.get_inverse_kinematics
+
+    def inverse_kinematics(pose, **kwargs):
+        if 100. <= pose[1] <= 200.:
+            return 10, []
+        return original_ik(pose, **kwargs)
+
+    monkeypatch.setattr(arm.sdk, 'get_inverse_kinematics', inverse_kinematics)
+    flow = PickPlace(cfg, arm, camera, events.append, confirm_motion=lambda *args: True)
+    with pytest.raises(ArmError, match='get_inverse_kinematics returned 10') as exc:
+        flow._go_to_observation([.6165, .3386], gripper_needed=True)
+
+    assert arm.sdk.commands == []
+    assert exc.value.code == 'OBSERVATION_IK_REJECTED'
+    event = next(row for row in events if row['event'] == 'ended')
+    assert event['stage'] == 'preflight'
+    assert event['vendor_code'] == 10
+    assert event['failed_pose_xyz_mm'][1] == pytest.approx(100., abs=5.)
+    assert event['failed_pose_xyz_mm'][2] == pytest.approx(400.)
+
+
 def test_observation_combines_turn_and_travel_after_vertical_clearance():
     from arm.config import offline_config
     from arm.offline import replay
@@ -55,6 +88,198 @@ def test_observation_combines_turn_and_travel_after_vertical_clearance():
     assert commands[1][-1] == pytest.approx(0.)
     assert len(requests) == 1
     np.testing.assert_allclose(actual[:3, :3], np.diag([1., -1., -1.]), atol=1e-9)
+
+
+def test_moving_source_changes_yaw_when_fixed_observation_is_out_of_reach(monkeypatch):
+    from arm.config import offline_config
+    from arm.geometry import nominal_observation_pose
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+    from arm.xarm import sdk_pose
+
+    cfg = offline_config()
+    cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'adaptive_observation': True})})
+    arm, camera = replay(cfg)
+    arm.supervised = True
+    start = transform(cfg.motion.observation_rotation, [.32, -.35, .45])
+    arm.sdk.pose = sdk_pose(start)
+    source = np.array([.5994, -.2652])
+    fixed = nominal_observation_pose(start, cfg.tcp_from_camera, source, cfg.vision.observation_m)
+    ceiling = 1000. * np.linalg.norm(fixed[:2, 3]) - 7.
+    monkeypatch.setattr(arm.sdk, 'is_tcp_limit', lambda pose, **_: (0, bool(np.linalg.norm(pose[:2]) > ceiling)))
+    events = []
+    flow = PickPlace(cfg, arm, camera, events.append, confirm_motion=lambda *args: True)
+    actual, _ = flow._go_to_observation(source, gripper_needed=False)
+    aimed_at = actual @ cfg.tcp_from_camera @ np.array([0., 0., cfg.vision.observation_m, 1.])
+    np.testing.assert_allclose(aimed_at[:2], source, atol=1e-9)
+    assert np.linalg.norm(actual[:2, 3]) * 1000. < ceiling
+    assert any(row.get('observation_yaw_deg') for row in events if row['stage'] == 'preflight')
+
+
+def test_observation_detours_when_crossing_near_base_is_rejected(monkeypatch):
+    from arm.config import offline_config
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+    from arm.xarm import sdk_pose
+
+    cfg = offline_config()
+    cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={
+        'adaptive_observation': True, 'combine_observation_motion': True,
+    })})
+    arm, camera = replay(cfg)
+    arm.supervised = True
+    start = transform(Rotation.from_euler('xyz', [180., 0., 90.], degrees=True).as_matrix(),
+                      [.346, -.204, .26128])
+    arm.sdk.pose = sdk_pose(start)
+    source = [.132778, .293115]
+
+    def tcp_limit(pose, **kwargs):
+        return 0, bool(pose[2] >= 390. and np.linalg.norm(pose[:2]) < 260.)
+
+    monkeypatch.setattr(arm.sdk, 'is_tcp_limit', tcp_limit)
+    events = []
+    flow = PickPlace(cfg, arm, camera, events.append, confirm_motion=lambda *args: True,
+                     planned_observation_yaw=np.deg2rad(39.68))
+    stopped, _ = flow._go_to_observation(source, gripper_needed=True)
+    aim = stopped @ cfg.tcp_from_camera @ np.array([0., 0., cfg.vision.observation_m, 1.])
+    np.testing.assert_allclose(aim[:2], source, atol=1e-9)
+    commands = [row[1] for row in arm.sdk.commands if row[0] == 'set_position']
+    assert len(commands) == 3
+    np.testing.assert_allclose(commands[0][:3], [346., -204., 400.])
+    np.testing.assert_allclose(commands[1][:3], [346., commands[-1][1], 400.])
+    preflight = next(row for row in events if row['stage'] == 'preflight' and row['event'] == 'ended')
+    assert preflight['rejected_observation_paths']
+    assert 'TCP_LIMIT' in preflight['rejected_observation_paths'][0]['error']
+
+
+def test_observation_passes_but_unreachable_pickup_is_rejected_before_movement(monkeypatch):
+    from arm.config import offline_config
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+    from arm.xarm import sdk_pose
+
+    cfg = offline_config()
+    cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'adaptive_observation': True})})
+    arm, camera = replay(cfg)
+    arm.supervised = True
+    arm.sdk.pose = sdk_pose(transform(cfg.motion.observation_rotation, [.381, -.364, .442]))
+    source = np.array([.5993, -.2653])
+    check_ik = arm.sdk.get_inverse_kinematics
+
+    def reject_pickup_at_clearance(pose, **kwargs):
+        if np.linalg.norm(np.asarray(pose[:2]) - source * 1000.) < 5.:
+            monkeypatch.setattr(arm.sdk, 'get_err_warn_code', lambda: (0, [0, 14]))
+            return 10, []
+        return check_ik(pose, **kwargs)
+
+    monkeypatch.setattr(arm.sdk, 'get_inverse_kinematics', reject_pickup_at_clearance)
+    events = []
+    flow = PickPlace(cfg, arm, camera, events.append, confirm_motion=lambda *args: True)
+    with pytest.raises(ArmError, match=r'PICKUP_CLEARANCE_REJECTED.*400.*get_inverse_kinematics returned 10'):
+        flow._go_to_observation(source, gripper_needed=True)
+
+    assert arm.sdk.commands == []
+    preflight = next(row for row in events if row['stage'] == 'preflight' and row['event'] == 'ended')
+    assert preflight['failed_pose_xyz_mm'][2] == pytest.approx(400.)
+    assert preflight['vendor_code'] == 10
+
+
+@pytest.mark.parametrize('warning', [False, True])
+def test_observation_replans_only_if_controller_stays_ready(monkeypatch, warning):
+    from arm.config import offline_config
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+
+    cfg = offline_config()
+    cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'adaptive_observation': True})})
+    arm, camera = replay(cfg)
+    arm.supervised = True
+    events = []
+    checks = []
+    check_path = arm.check_path
+
+    def fail_first_path(path, **kwargs):
+        checks.append(path)
+        if len(checks) == 1:
+            if warning:
+                monkeypatch.setattr(arm.sdk, 'get_err_warn_code', lambda: (0, [0, 14]))
+            raise ArmError('TCP_LIMIT', 'mock rejected pose')
+        return check_path(path, **kwargs)
+
+    monkeypatch.setattr(arm, 'check_path', fail_first_path)
+    flow = PickPlace(cfg, arm, camera, events.append, confirm_motion=lambda *args: True)
+    if warning:
+        with pytest.raises(ArmError, match='TCP_LIMIT'):
+            flow._go_to_observation([.45, -.25], gripper_needed=False)
+        assert len(checks) == 1
+        assert not arm.sdk.commands
+    else:
+        flow._go_to_observation([.45, -.25], gripper_needed=False)
+        assert len(checks) > 1
+    result = next(row for row in events if row['stage'] == 'preflight' and row['event'] == 'ended')
+    assert len(result['rejected_observation_paths']) == 1
+    assert ('replan_controller_state' in result) is warning
+
+
+@pytest.mark.parametrize('combined', [False, True])
+def test_observation_avoids_controller_choosing_opposite_half_turn(monkeypatch, combined):
+    from arm.config import offline_config
+    from arm.geometry import nominal_observation_pose
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+    from arm.xarm import sdk_pose
+
+    cfg = offline_config()
+    cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'combine_observation_motion': combined})})
+    arm, camera = replay(cfg)
+    arm.supervised = True
+    start = transform(Rotation.from_euler('xyz', [180., 0., 179.99996], degrees=True).as_matrix(),
+                      [.550, 0., .26428])
+    arm.sdk.pose = sdk_pose(start)
+    source = [.375219, .263506]
+    goal = nominal_observation_pose(start, cfg.tcp_from_camera, source, cfg.vision.observation_m)
+    targets, confirmations = [], []
+    sdk_move, wait = arm.sdk.set_position, arm.wait_until_motion_complete
+    segment_start = start
+
+    def record_start(*args, **kwargs):
+        nonlocal segment_start
+        segment_start = arm.read_tcp_pose()
+        return sdk_move(*args, **kwargs)
+
+    def sample_controller(*args, pose, path_monitor, **kwargs):
+        # The logged controller advanced 0.5% along the line and picked the other turn at 180°.
+        delta = Rotation.from_matrix(segment_start[:3, :3].T @ pose[:3, :3]).as_rotvec()
+        fraction = .005 if combined else .007
+        actual_rotation = -delta if np.linalg.norm(delta) >= np.deg2rad(179.) else delta
+        path_monitor(transform(segment_start[:3, :3] @ Rotation.from_rotvec(fraction * actual_rotation).as_matrix(),
+                               segment_start[:3, 3] + fraction * (pose[:3, 3] - segment_start[:3, 3])))
+        targets.append(pose)
+        return wait(*args, pose=pose, path_monitor=path_monitor, **kwargs)
+
+    monkeypatch.setattr(arm.sdk, 'set_position', record_start)
+    monkeypatch.setattr(arm, 'wait_until_motion_complete', sample_controller)
+    flow = PickPlace(cfg, arm, camera, lambda _: None,
+                     confirm_motion=lambda stage, *_: confirmations.append(stage) or True)
+    actual, _ = flow._go_to_observation(source, gripper_needed=False)
+    assert confirmations == ['observation']
+    assert len(targets) == (3 if combined else 4)
+    expected_xy = (start[:2, 3] + goal[:2, 3]) / 2 if combined else start[:2, 3]
+    np.testing.assert_allclose(targets[1][:3, 3], [*expected_xy, .4], atol=1e-9)
+    np.testing.assert_allclose(actual, goal, atol=1e-9)
+
+
+def test_pick_does_not_open_a_gripper_already_holding_an_object(monkeypatch):
+    from arm.config import offline_config
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+
+    cfg = offline_config()
+    arm, camera = replay(cfg)
+    monkeypatch.setattr(arm, "gripper_status", lambda: {"fault": 0, "state": "grasping"})
+    with pytest.raises(ArmError, match="GRIPPER_NOT_RELEASED"):
+        PickPlace(cfg, arm, camera, lambda row: None).pick_test()
+    assert not arm.sdk.commands
 
 
 def test_pick_rejects_unverified_force_before_any_motion():
@@ -329,7 +554,8 @@ def test_symmetric_pick_selects_short_rotation_and_preserves_marker_yaw(allow_cl
         assert yaw_of(placed_marker) == pytest.approx(expected_yaw, abs=.01)
 
 
-def test_supervised_pick_place_releases_at_pick_height_and_keeps_target_yaw():
+@pytest.mark.parametrize('combined_transfer', [False, True])
+def test_supervised_pick_place_releases_at_pick_height_and_keeps_target_yaw(combined_transfer):
     from arm.config import offline_config
     from arm.geometry import marker_pose, yaw_of
     from arm.offline import replay
@@ -339,6 +565,7 @@ def test_supervised_pick_place_releases_at_pick_height_and_keeps_target_yaw():
     cfg = original.model_copy(update={
         'motion': original.motion.model_copy(update={
             'transfer_tcp_z_mm': 400., 'pregrasp_clearance_mm': 40., 'retreat_clearance_mm': 100.,
+            'combine_transfer_motion': combined_transfer,
         }),
         'placement': original.placement.model_copy(update={'z_offset_mm': 0.}),
         'grasp': original.grasp.model_copy(update={'symmetric_180': True, 'closing_axis_tcp': [0, 1, 0]}),
@@ -350,12 +577,85 @@ def test_supervised_pick_place_releases_at_pick_height_and_keeps_target_yaw():
                      confirm_motion=lambda stage, *_: stages.append(stage) or True)
     assert flow.pick_place()['motion_completed']
     assert stages.index('trial_lift_motion') < stages.index('transfer') < stages.index('lower')
+    assert ('rotate_at_transfer_height' in stages) is not combined_transfer
     assert stages.index('release_height') < stages.index('release') < stages.index('retreat')
     plan = next(row for row in events if row.get('stage') == 'plan_placement' and 'release_tcp_m' in row)
     release_z = plan['release_tcp_m'][2][3]
     assert release_z == pytest.approx(plan['actual_pick_tcp_z_m'])
     assert plan['planned_tcp_m'][1][2][3] == pytest.approx(.4)
-    assert plan['planned_tcp_m'][3][2][3] - release_z == pytest.approx(.04)
+    transfer = next(row for row in events if row['stage'] == 'transfer' and row['event'] == 'ended')
+    expected = plan['planned_tcp_m'][1]
+    np.testing.assert_allclose(transfer['target_tcp_m'], expected, atol=1e-9)
+    assert plan['planned_tcp_m'][-2][2][3] - release_z == pytest.approx(.04)
     assert arm.read_tcp_pose()[2, 3] - release_z == pytest.approx(.1)
     np.testing.assert_allclose(arm.sdk.marker_on_table[:2, 3], cfg.task.target_xy_m, atol=.005)
     assert yaw_of(arm.sdk.marker_on_table) == pytest.approx(cfg.task.target_yaw_rad, abs=.01)
+
+
+def test_combined_half_turn_transfer_checks_both_legs_at_carry_height(monkeypatch):
+    from arm.config import Target, offline_config
+    from arm.geometry import rotation_error, translated
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+
+    cfg = offline_config()
+    cfg = cfg.model_copy(update={
+        'motion': cfg.motion.model_copy(update={'transfer_tcp_z_mm': 400., 'combine_transfer_motion': True}),
+        'task': cfg.task.model_copy(update={'target': Target(x_mm=346., y_mm=-204., yaw_deg=0.)}),
+        'placement': cfg.placement.model_copy(update={'z_offset_mm': 0.}),
+    })
+    arm, camera = replay(cfg)
+    arm.supervised = True
+    pick = transform(Rotation.from_euler('xyz', [180., 0., 180.], degrees=True).as_matrix(), [.31, .195, .2])
+    lifted = translated(pick, [0., 0., .03])
+    tcp_from_marker = transform(cfg.motion.observation_rotation)
+    paths = []
+    check_path = arm.check_path
+
+    def record_checks(waypoints, **kwargs):
+        paths.append(waypoints)
+        return check_path(waypoints, **kwargs)
+
+    monkeypatch.setattr(arm, 'check_path', record_checks)
+    flow = PickPlace(cfg, arm, camera, lambda _: None)
+    carry_start, travel, rotated, _, release = flow._place_path(lifted, pick, tcp_from_marker)
+    midpoint, end = travel
+    assert paths[0] == [lifted, carry_start, midpoint, end]
+    np.testing.assert_allclose(midpoint[:3, 3], [.328, -.0045, .4], atol=1e-9)
+    assert np.rad2deg(rotation_error(carry_start, midpoint)) == pytest.approx(90.)
+    assert np.rad2deg(rotation_error(midpoint, end)) == pytest.approx(90.)
+    np.testing.assert_allclose(end, rotated)
+    np.testing.assert_allclose((release @ tcp_from_marker)[:3, :3], np.eye(3), atol=1e-9)
+
+
+def test_rejected_placement_path_stops_before_grasp_confirmation(monkeypatch):
+    from arm.config import Target, offline_config
+    from arm.geometry import marker_pose
+    from arm.offline import replay
+    from arm.pick_place import PickPlace
+
+    original = offline_config()
+    cfg = original.model_copy(update={
+        'motion': original.motion.model_copy(update={'transfer_tcp_z_mm': 400.}),
+        'placement': original.placement.model_copy(update={'z_offset_mm': 0.}),
+        'task': original.task.model_copy(update={'target': Target(x_mm=346., y_mm=-204., yaw_deg=90.)}),
+        'grasp': original.grasp.model_copy(update={'symmetric_180': True, 'closing_axis_tcp': [0, 1, 0]}),
+    })
+    arm, camera = replay(cfg, object_pose=marker_pose([.31, .195, .06], np.deg2rad(122.43)))
+    arm.supervised = True
+
+    def is_tcp_limit(pose, **kwargs):
+        return 0, bool(np.allclose(pose[:3], [346., -204., 400.], rtol=0., atol=.01)
+                       and abs(np.rad2deg(pose[5]) + 57.57) < 1.)
+
+    monkeypatch.setattr(arm.sdk, 'is_tcp_limit', is_tcp_limit)
+    stages, events = [], []
+    flow = PickPlace(cfg, arm, camera, events.append, confirm_lift=lambda: True,
+                     confirm_motion=lambda stage, *_: stages.append(stage) or True)
+    with pytest.raises(ArmError, match=r'TCP_LIMIT.*400\.0'):
+        flow.pick_place()
+
+    assert 'grasp_approach' not in stages
+    assert all(row[1] == cfg.gripper.open_mm for row in arm.sdk.commands if row[0] == 'set_gripper_g2_position')
+    assert not flow.object_gripped
+    assert any(row.get('error_code') == 'TCP_LIMIT' and row['stage'] == 'placement_preflight' for row in events)

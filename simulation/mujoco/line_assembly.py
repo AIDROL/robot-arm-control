@@ -151,6 +151,7 @@ def make_scene(
     fixed_components: tuple[str, ...] = (),
     mount_proxies: bool = True,
     fat_key_proxies: bool = True,
+    component_marker_ids: dict[str, int] | None = None,
 ) -> mujoco.MjModel:
     source = menagerie.get("ufactory_xarm7").path() / "scene.xml"
     spec = mujoco.MjSpec.from_file(str(source))
@@ -203,7 +204,8 @@ def make_scene(
             )
 
     for index, ((name, color), x) in enumerate(zip(components, target_xs)):
-        marker_id = [n for n, _ in COMPONENTS].index(name)
+        marker_id = (component_marker_ids[name] if component_marker_ids is not None
+                     else [n for n, _ in COMPONENTS].index(name))
         world.add_geom(
             name=f"target_{name}", type=mujoco.mjtGeom.mjGEOM_BOX,
             pos=[x, TARGET_Y, TABLE_Z + 0.001],

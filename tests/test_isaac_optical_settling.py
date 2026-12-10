@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from simulation.isaac_michelson_control import Experiment
+from simulation.isaac.isaac_michelson_control import Experiment
 
 
 class OpticalSettlingTests(unittest.TestCase):

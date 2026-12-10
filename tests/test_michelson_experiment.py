@@ -1,3 +1,4 @@
+import json
 import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -6,10 +7,12 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from simulation.michelson_experiment import load_layout,make_scene,latch_base
+from simulation.mujoco.michelson_experiment import load_layout,make_scene,latch_base
 from simulation.michelson_assembly_optics import trace,from_state,PhaseGradientSearch
-from simulation.scene_recording import StateRecorder,draw_paths
-from simulation.task_space_control import phases_for_scene
+from simulation.mujoco.scene_recording import StateRecorder,draw_paths
+from simulation.mujoco.task_space_control import phases_for_scene
+from simulation.isaac.isaac_michelson_control import bench_grasp
+from scripts.plan_michelson_hardware import isaac_capture_config, plan, write_tasks
 
 
 class FullMichelsonTests(unittest.TestCase):
@@ -22,6 +25,103 @@ class FullMichelsonTests(unittest.TestCase):
         mujoco.mj_resetDataKeyframe(self.model,data,self.model.key('home').id)
         mujoco.mj_forward(self.model,data)
         return data
+
+    def test_problem_drives_real_tasks_and_isaac_layout(self):
+        problem_path = Path(__file__).resolve().parents[1] / 'configs/problems/michelson.json'
+        problem = json.loads(problem_path.read_text())
+        marker = problem['markers'].pop('22')
+        marker['target'].update(x_mm=520., y_mm=10., yaw_deg=165.)
+        marker['marker_size_mm'] = 24.
+        marker['grasp']['close_mm'] = 48
+        problem['markers']['19'] = marker
+        problem['assembly_order'] = [19, 3, 21]
+        report = plan(site=problem)
+        with TemporaryDirectory() as temporary:
+            tasks = Path(temporary) / 'tasks'
+            write_tasks(tasks, report, problem, selected=problem['assembly_order'])
+            job = json.loads((tasks / 'task-id19.json').read_text())
+            self.assertEqual(job['target'], marker['target'])
+            self.assertEqual(job['marker_size_mm'], 24.)
+            self.assertEqual(job['part_grasp']['close_mm'], 48)
+            self.assertEqual(job['source']['mode'], 'hik')
+
+            config = isaac_capture_config(None, report, problem)
+            self.assertEqual(config['bench_capture']['marker_ids']['mirror'], 19)
+            self.assertEqual(config['bench_capture']['assembly_order'], ['mirror', 'pinhole', 'lens_2'])
+            self.assertEqual(config['bench_capture']['observations']['19']['xy_mm'], marker['initial_pose']['xy_mm'])
+            layout = Path(temporary) / 'configuration.json'
+            layout.write_text(json.dumps(config))
+            _, targets = load_layout(layout)
+            mirror_target = targets['mirror']
+            marker, _, _ = bench_grasp(mirror_target, config['bench_capture']['part_geometry']['mirror'])
+            np.testing.assert_allclose(marker[:2], [-.01, .52], atol=1e-6)
+
+            capture = Path(temporary) / 'overhead.json'
+            capture.write_text(json.dumps({'19': {'marker_id': 19, 'xy_mm': [380., 56.], 'yaw_deg': 144., 'base_z_mm': 199.}}))
+            updated = isaac_capture_config(capture, report, problem, selected=[19])
+            self.assertEqual(updated['bench_capture']['observations']['19']['xy_mm'], [380., 56.])
+
+    def test_isaac_bench_matches_label_height_tool_and_grasp(self):
+        problem_path = Path(__file__).resolve().parents[1] / 'configs/problems/michelson.json'
+        problem = json.loads(problem_path.read_text())
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'configuration.json'
+            path.write_text(json.dumps(isaac_capture_config(None, plan(site=problem), problem)))
+            config, targets = load_layout(path)
+        model = make_scene(config, targets)
+        data = mujoco.MjData(model)
+        mujoco.mj_resetDataKeyframe(model, data, model.key('home').id)
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_camlight(model, data)
+        table = model.geom('workbench').pos[2] + model.geom('workbench').size[2]
+        base = data.body('link_base')
+        base_R = Rotation.from_quat(base.xquat[[1, 2, 3, 0]])
+        self.assertAlmostEqual(base.xpos[2] - table, .008)
+        tcp, camera = data.site('pinch_center'), data.camera('wrist_rgbd')
+        tcp_R = tcp.xmat.reshape(3, 3)
+        eye = np.asarray(config['bench_capture']['simulation_tool']['T_tcp_from_camera'])
+        np.testing.assert_allclose(tcp_R.T @ (camera.xpos - tcp.xpos), eye[:3, 3], atol=1e-8)
+        np.testing.assert_allclose(tcp_R.T @ camera.xmat.reshape(3, 3) @ np.diag([1, -1, -1]), eye[:3, :3], atol=1e-8)
+        self.assertAlmostEqual(np.linalg.norm(data.body('link7').xpos - tcp.xpos), .172)
+        for name, geometry in config['bench_capture']['part_geometry'].items():
+            marker_id = config['bench_capture']['marker_ids'][name]
+            measured = problem['markers'][str(marker_id)]['initial_pose']
+            site = data.site(name + '_top_marker')
+            np.testing.assert_allclose(base_R.inv().apply(site.xpos - base.xpos),
+                                       [*(np.asarray(measured['xy_mm']) / 1000.), .199], atol=2e-6)
+            self.assertAlmostEqual(data.site(name + '_support_bottom').xpos[2], table)
+            body = data.body(name)
+            pose = np.eye(4)
+            pose[:3, :3], pose[:3, 3] = body.xmat.reshape(3, 3), body.xpos
+            marker, grasp, _ = bench_grasp(pose, geometry)
+            np.testing.assert_allclose(marker, site.xpos)
+            np.testing.assert_allclose(grasp - marker, [0., 0., -.04])
+
+    def test_splitter_marker_aligned_with_carrier_and_keeps_optical_heading(self):
+        problem_path = Path(__file__).resolve().parents[1] / 'configs/problems/michelson.json'
+        problem = json.loads(problem_path.read_text())
+        config = isaac_capture_config(None, plan(site=problem), problem)
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'configuration.json'
+            path.write_text(json.dumps(config))
+            config, targets = load_layout(path)
+        model = make_scene(config, targets)
+        data = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, data)
+        body_rotation = data.body('pinhole').xmat.reshape(3, 3)
+        marker_rotation = data.site('pinhole_top_marker').xmat.reshape(3, 3)
+        tile_rotation = data.geom('pinhole_top_aruco_white').xmat.reshape(3, 3)
+        np.testing.assert_allclose(abs(body_rotation.T @ tile_rotation), np.eye(3), atol=1e-8)
+        base_rotation = data.body('link_base').xmat.reshape(3, 3)
+        base_marker_x = base_rotation.T @ marker_rotation[:, 0]
+        self.assertAlmostEqual(np.rad2deg(np.arctan2(base_marker_x[1], base_marker_x[0])),
+                               problem['markers']['3']['initial_pose']['yaw_deg'])
+        normal = data.site('pinhole_optical_axis').xmat.reshape(3, 3)[:, 2]
+        optical_line_in_marker = marker_rotation.T @ np.cross([0., 0., 1.], normal)
+        self.assertAlmostEqual(np.rad2deg(np.arctan2(optical_line_in_marker[1], optical_line_in_marker[0])) % 180., 45.)
+        marker_in_body = body_rotation.T @ marker_rotation
+        target_marker_x = (base_rotation.T @ targets['pinhole'][:3, :3] @ marker_in_body)[:, 0]
+        self.assertAlmostEqual(np.rad2deg(np.arctan2(target_marker_x[1], target_marker_x[0])), 90.)
 
     def design_data(self):
         data=self.data()
@@ -78,7 +178,7 @@ class FullMichelsonTests(unittest.TestCase):
 class ReplayDetectorTests(unittest.TestCase):
     def test_full_layout_sensor_fields_are_mapped_and_raw_counts_preserved(self):
         import cv2
-        from simulation.scene_recording import publish_recorded_detector
+        from simulation.mujoco.scene_recording import publish_recorded_detector
         config,_=load_layout()
         with TemporaryDirectory() as temporary:
             root=Path(temporary);counts=np.zeros((32,32),np.uint16);counts[12:20,12:20]=1000

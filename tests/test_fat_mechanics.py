@@ -1,8 +1,8 @@
 import unittest
 import mujoco
 import numpy as np
-from simulation.fat_mechanics import make_scene, RATIO
-from simulation.michelson_optics import evaluate, FringeSearch
+from simulation.mujoco.fat_mechanics import make_scene, RATIO
+from simulation.mujoco.michelson_optics import evaluate, FringeSearch
 
 
 class MechanicsTests(unittest.TestCase):
@@ -66,7 +66,7 @@ class EvidenceTests(unittest.TestCase):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         import cv2
-        from simulation.michelson_optics import SPEC, SIZE
+        from simulation.mujoco.michelson_optics import SPEC, SIZE
         with TemporaryDirectory() as temporary:
             folder=Path(temporary)
             obs,_=evaluate([0,1,0],64,capture_folder=folder)

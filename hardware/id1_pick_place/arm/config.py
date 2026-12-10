@@ -302,10 +302,12 @@ class Motion(Settings):
     table_z_mm: float | None = None
     minimum_tcp_z_mm: float | None = None
     observation_tcp_z_mm: float | None = None
+    adaptive_observation: bool = False
     combine_observation_motion: bool = False
     observation_reference_z_mm: float | None = None
     observation_rpy_deg: Vec3 | None = None
     transfer_tcp_z_mm: float | None = None
+    combine_transfer_motion: bool = False
     pregrasp_clearance_mm: float | None = Field(None, gt=0)
     clearance_transit_mm_s: float | None = Field(None, gt=0, le=150)
     retreat_clearance_mm: float | None = Field(None, gt=0)

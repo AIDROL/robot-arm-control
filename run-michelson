@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Capture one bench scene, simulate the assembly, and optionally execute it."""
+
+import argparse
+from datetime import datetime, timezone
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from hardware.id1_pick_place.bench_handoff import assembly_order, read_json, verified_routes, write_json
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_PROBLEM = ROOT / "configs/problems/michelson.json"
+HARDWARE = ROOT / "hardware/id1_pick_place/run-id1"
+ISAAC = ROOT / "simulation/isaac"
+
+
+def run(args):
+    if args.execute and not sys.stdin.isatty():
+        raise ValueError("实机执行需要交互终端，在每件工件抓取前输入 GRASP")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    out = (args.output or ROOT / "runs" / f"{stamp}-bench").resolve()
+    out.mkdir(parents=True)
+    print(f"本轮记录 {out}", flush=True)
+    status = {"status": "started"}
+
+    def stage(name):
+        status.update(stage=name)
+        write_json(out / "workflow.json", status)
+        print(name, flush=True)
+
+    def launch(*command):
+        subprocess.run(command, cwd=ROOT, check=True)
+
+    try:
+        stage("读取任务配置")
+        problem_source = args.problem.resolve()
+        frozen_problem = out / "problem.json"
+        problem = read_json(problem_source)
+        assembly_order(problem)
+        speed = problem["workflow"]["speed_scale"]
+        if not 1. <= speed <= 3.:
+            raise ValueError("workflow.speed_scale 必须在 1 到 3 之间")
+        layout = (problem_source.parent / problem["simulation_layout"]).resolve()
+        frozen_layout = out / "layout.json"
+        shutil.copyfile(layout, frozen_layout)
+        problem["simulation_layout"] = frozen_layout.name
+        write_json(frozen_problem, problem)
+        hardware_options = ("--problem", str(frozen_problem))
+        capture = out / "capture"
+        snapshot = capture / "overhead.json"
+        if args.offline is None:
+            stage("海康初扫")
+            launch(HARDWARE, "locate", *hardware_options, "--snapshot-dir", str(capture))
+        else:
+            stage("读取离线初扫")
+            capture.mkdir()
+            shutil.copyfile(args.offline, snapshot)
+            image = args.offline.with_name("overhead.jpg")
+            if image.is_file():
+                shutil.copyfile(image, capture / image.name)
+        stage("Isaac 全流程摆放")
+        simulation = out / "isaac"
+        try:
+            launch("bash", ISAAC / "run_isaac_michelson.sh", *hardware_options,
+                   "--snapshot", str(snapshot), "--output", str(simulation))
+        except subprocess.CalledProcessError as error:
+            result = simulation / "result.json"
+            reason = read_json(result).get("failure") if result.is_file() else None
+            raise ValueError(f"Isaac 摆放中止，{reason or '详见 ' + str(out / 'isaac.log')}") from error
+        stage("验收仿真和导出路点")
+        _, routes = verified_routes(simulation, frozen_problem, snapshot)
+        write_json(out / "handoff.json", {"frame": "xarm_base", "routes": routes})
+        if args.execute:
+            stage("海康复拍、控制器整批预检和实机执行")
+            launch(HARDWARE, "run", *hardware_options, "--continuous", "--smooth", "--speed-scale", str(speed),
+                   "--simulation-handoff", str(simulation), "--snapshot-dir", str(out / "recapture"))
+        status["status"] = "passed"
+        stage("实机抓放指令完成" if args.execute else "仿真和路点交接验收完成")
+    except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
+        status.update(status="failed", error=str(error) or type(error).__name__)
+        write_json(out / "workflow.json", status)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="仿真验收通过、现场复拍和预检后执行实机")
+    mode.add_argument("--offline", type=Path, metavar="OVERHEAD_JSON", help="已有初扫，仅仿真，不接设备")
+    parser.add_argument("--problem", type=Path, default=DEFAULT_PROBLEM, help="任务 JSON")
+    parser.add_argument("--output", type=Path, help="新的本轮记录目录")
+    args = parser.parse_args()
+    try:
+        run(args)
+    except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"流程停止：{error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

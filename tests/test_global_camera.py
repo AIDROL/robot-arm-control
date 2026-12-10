@@ -4,7 +4,7 @@ import unittest
 import cv2
 import numpy as np
 
-from simulation.global_camera import DICTIONARY, locate, select_objects
+from simulation.mujoco.global_camera import DICTIONARY, locate, select_objects
 
 
 class GlobalCameraTests(unittest.TestCase):

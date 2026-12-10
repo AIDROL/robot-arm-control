@@ -8,23 +8,27 @@ from datetime import datetime, timezone
 from typing import Protocol
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from .camera import FreshFrames
 from .geometry import (
     ArmError,
+    cartesian_turn_waypoints,
     checked_transform,
     grasp_pose,
     observation_pose,
     nominal_observation_pose,
+    marker_pose,
     OBSERVATION_TCP_Z_M,
     release_pose,
     rotation_error,
     translated,
     trial_depth,
+    wrap_yaw,
     yaw_of,
 )
 from .perception import MarkerTracker
-from .pregrasp import align_rgb, measure_marker, rotate_target, select_target
+from .pregrasp import align_rgb, measure_marker, plan_target, rotate_target, select_target
 
 
 def utc():
@@ -109,7 +113,8 @@ class PickRecord:
 class PickPlace:
     def __init__(self, config, arm, camera, emit, canceled=lambda: False,
                  *, allow_negative_release=False, coarse_locator: CoarseLocator | None = None, confirm_lift=None,
-                 confirm_motion=None, auto_once=False):
+                 confirm_motion=None, auto_once=False, planned_observation_yaw=None, planned_grasp_flip=None,
+                 planned_route=None):
         self.config, self.arm = config, arm
         self.frames = FreshFrames(camera)
         self.emit, self.canceled = emit, canceled
@@ -118,8 +123,12 @@ class PickPlace:
         self.confirm_lift = confirm_lift if confirm_lift is not None else getattr(arm, "confirm_lift", None)
         self.confirm_motion = confirm_motion
         self.auto_once = auto_once
+        self.planned_observation_yaw = planned_observation_yaw
+        self.planned_grasp_flip = planned_grasp_flip
+        self.planned_route = planned_route
         self._confirmed_motion_stages = set()
         self._stage_paths = {}
+        self._preview_speed_limits = {}
         self.tracker = self._tracker()
         self.iterations = 0
         self.current_phase = "preflight"
@@ -163,7 +172,8 @@ class PickPlace:
             yield details
         except BaseException as error:
             details.update(error=str(error), error_code=getattr(error, "code", type(error).__name__))
-            for key in ("vendor_method", "vendor_code", "gripper_fault", "controller_faults"):
+            for key in ("vendor_method", "vendor_code", "gripper_fault", "controller_faults",
+                        "failed_pose_xyz_mm", "failed_pose_rpy_deg"):
                 if hasattr(error, key):
                     details[key] = getattr(error, key)
             raise
@@ -195,8 +205,9 @@ class PickPlace:
                         raise ArmError('MOTION_UNAUTHORIZED')
                     self._confirmed_motion_stages.add(stage)
                 self._check_cancel()
-            limit = self.config.motion.speed_m_s
-            speed = limit if speed is None else speed
+            if speed is None:
+                speed = self.config.motion.speed_m_s
+            speed = min(speed, self._preview_speed_limits.get(name, speed))
             details.update(target_tcp_m=goal.tolist(), speed_m_s=speed, acceleration_m_s2=acceleration)
             initial_joints = self.arm.read_joint_angles() if name == 'pregrasp_rotation' else None
             motion_started = self.arm.clock()
@@ -323,28 +334,36 @@ class PickPlace:
                            candidate_only=True, absolute_accuracy_verified=False)
         return observation
 
-    def _path_to(self, current, target, clearance_z, *, rotate_during_translation=False):
+    def _path_to(self, current, target, clearance_z, *, rotate_during_translation=False, via_xy=None):
         """Clear vertically before changing XY or orientation, then descend."""
         clear = at_z(current, max(current[2, 3], target[2, 3], clearance_z))
         oriented = clear.copy()
         oriented[:3, :3] = target[:3, :3]
         above = at_z(target, clear[2, 3])
         path = [current]
-        waypoints = (clear, above, target) if rotate_during_translation else (clear, oriented, above, target)
+        waypoints = [clear, above, target] if rotate_during_translation else [clear, oriented, above, target]
+        if via_xy is not None:
+            corner = oriented.copy()
+            corner[:2, 3] = via_xy
+            if rotate_during_translation:
+                first = np.linalg.norm(via_xy - clear[:2, 3])
+                second = np.linalg.norm(above[:2, 3] - via_xy)
+                initial = clear[:3, :3]
+                turn = Rotation.from_matrix(initial.T @ above[:3, :3]).as_rotvec()
+                corner[:3, :3] = initial @ Rotation.from_rotvec(first / (first + second) * turn).as_matrix()
+            waypoints.insert(-2, corner)
         for pose in waypoints:
             if not np.allclose(pose, path[-1], rtol=0, atol=1e-12):
-                path.append(pose)
+                path.extend(cartesian_turn_waypoints(path[-1], pose))
         return path
 
     def _go_to_observation(self, coarse_xy, *, gripper_needed):
         config, motion = self.config, self.config.motion
         with self.phase("preflight") as details:
             current = self.arm.read_settled_pose()
-            goal = nominal_observation_pose(current[0], config.tcp_from_camera, coarse_xy, config.vision.observation_m)
-            path = self._path_to(current[0], goal, OBSERVATION_TCP_Z_M,
-                                 rotate_during_translation=motion.combine_observation_motion)
+            check_pickup = gripper_needed and self._needs_coarse_pickup_check()
+            path = self._plan_observation(current[0], coarse_xy, details, check_pickup=check_pickup)
             self._stage_paths['observation'] = path
-            details["planned_tcp_m"] = [pose.tolist() for pose in path]
         with self.phase("initialize"):
             self.arm.initialize_motion()
             if gripper_needed:
@@ -356,6 +375,129 @@ class PickPlace:
             sample = self._move("observation_move", waypoint, speed=profile.observation_mm_s/1000.,
                                 acceleration=profile.transfer_acceleration_mm_s2/1000.)
         return sample
+
+    def _observation_paths(self, current, coarse_xy):
+        config = self.config
+        motion = config.motion
+        args = current, config.tcp_from_camera, coarse_xy, config.vision.observation_m
+        transferred = (checked_transform(self.planned_route["observation_tcp_m"])
+                       if self.planned_route is not None else None)
+        default = transferred if transferred is not None else nominal_observation_pose(*args)
+        if not motion.adaptive_observation:
+            yield self._path_to(current, default, OBSERVATION_TCP_Z_M,
+                                rotate_during_translation=motion.combine_observation_motion)
+            return
+
+        # Rotate the calibrated camera offset toward the part to reduce TCP reach.
+        offset = np.asarray(coarse_xy) - default[:2, 3]
+        inward = wrap_yaw(np.arctan2(coarse_xy[1], coarse_xy[0]) - np.arctan2(offset[1], offset[0]))
+        yaws = []
+        outward = wrap_yaw(inward + np.pi)
+        candidates = ((yaw_of(transferred),) if transferred is not None else
+                      (self.planned_observation_yaw, inward, 0., inward - np.pi / 6, inward + np.pi / 6,
+                       outward, outward - np.pi / 6, outward + np.pi / 6))
+        for yaw in candidates:
+            if yaw is None:
+                continue
+            if all(abs(wrap_yaw(yaw - other)) > np.deg2rad(2.) for other in yaws):
+                yaws.append(yaw)
+
+        def segment_radius(first, last):
+            delta = last - first
+            distance_squared = delta @ delta
+            fraction = np.clip(-(first @ delta) / distance_squared, 0., 1.) if distance_squared else 0.
+            return np.linalg.norm(first + fraction * delta)
+
+        detours = []
+        for yaw in yaws:
+            goal = transferred if transferred is not None else nominal_observation_pose(*args, yaw=yaw)
+            departure, arrival = current[:2, 3], goal[:2, 3]
+            direct_radius = segment_radius(departure, arrival)
+            corners = [np.array([departure[0], arrival[1]]), np.array([arrival[0], departure[1]])]
+            bypasses = [(min(segment_radius(departure, corner), segment_radius(corner, arrival)), corner)
+                        for corner in corners]
+            bypasses.sort(key=lambda item: -item[0])
+            starts = [current]
+            if (current[2, 3] > OBSERVATION_TCP_Z_M + motion.position_tolerance_m
+                    and np.linalg.norm(goal[:2, 3]) > np.linalg.norm(current[:2, 3])):
+                starts.insert(0, at_z(current, OBSERVATION_TCP_Z_M))
+            for start in starts:
+                modes = (True, False) if motion.combine_observation_motion else (False,)
+                for combine in modes:
+                    path = self._path_to(start, goal, OBSERVATION_TCP_Z_M, rotate_during_translation=combine)
+                    yield path if start is current else [current, *path]
+                for radius, corner in bypasses:
+                    if radius <= direct_radius + 1e-6:
+                        continue
+                    for combine in modes:
+                        path = self._path_to(start, goal, OBSERVATION_TCP_Z_M,
+                                             rotate_during_translation=combine, via_xy=corner)
+                        detours.append(path if start is current else [current, *path])
+        yield from detours
+
+    def _needs_coarse_pickup_check(self):
+        return (self.config.motion.adaptive_observation and self.arm.supervised
+                and self.planned_route is None
+                and np.allclose(self.config.grasp.marker_to_pinch_m[:2], 0.))
+
+    def _observation_checks(self, path, coarse_xy, *, check_pickup):
+        yield False, path
+        if check_pickup:
+            above_pickup = path[-1].copy()
+            above_pickup[:2, 3] = coarse_xy
+            yield True, [path[-1], above_pickup]
+
+    @staticmethod
+    def _observation_ik_rejected(error):
+        return (getattr(error, 'vendor_method', None) == 'get_inverse_kinematics'
+                and error.vendor_code == 10)
+
+    def _plan_observation(self, current, coarse_xy, details, *, check_pickup=False):
+        rejected = []
+        pickup_failure = None
+        for path in self._observation_paths(current, coarse_xy):
+            self._check_cancel()
+            yaw_deg = float(np.rad2deg(yaw_of(path[-1])))
+            details.update(planned_tcp_m=[pose.tolist() for pose in path], observation_yaw_deg=yaw_deg)
+            try:
+                for pickup_segment, waypoints in self._observation_checks(path, coarse_xy, check_pickup=check_pickup):
+                    if pickup_segment:
+                        above_pickup = waypoints[-1]
+                        details['coarse_pickup_tcp_m'] = above_pickup.tolist()
+                    self.arm.check_path(waypoints)
+            except ArmError as error:
+                ik = self._observation_ik_rejected(error)
+                pose_detail = (f'; xyz_mm={error.failed_pose_xyz_mm}, rpy_deg={error.failed_pose_rpy_deg}'
+                               if ik else '')
+                if pickup_segment and (ik or error.code in {'TCP_LIMIT', 'JOINT_LIMIT'}):
+                    xy_mm = np.round(np.asarray(coarse_xy) * 1000., 2).tolist()
+                    pickup_failure = failure = ArmError('PICKUP_CLEARANCE_REJECTED',
+                        f'Hik source XY={xy_mm} mm at Z={above_pickup[2, 3] * 1000.:g} mm; {error}{pose_detail}')
+                elif ik:
+                    failure = ArmError('OBSERVATION_IK_REJECTED', f'{error}{pose_detail}')
+                else:
+                    failure = error
+                if ik:
+                    failure.vendor_method = error.vendor_method
+                    failure.vendor_code = error.vendor_code
+                    failure.failed_pose_xyz_mm = error.failed_pose_xyz_mm
+                    failure.failed_pose_rpy_deg = error.failed_pose_rpy_deg
+                if (not self.config.motion.adaptive_observation
+                        or (not ik and error.code not in {'TCP_LIMIT', 'JOINT_LIMIT'})):
+                    raise failure
+                rejected.append({'yaw_deg': yaw_deg, 'error': str(failure)})
+                details['rejected_observation_paths'] = rejected
+                # Do not retry after a controller warning or another change in readiness.
+                try:
+                    self.arm._idle(ready=True)
+                except ArmError as state_error:
+                    details['replan_controller_state'] = str(state_error)
+                    raise failure from state_error
+            else:
+                return path
+        if pickup_failure is not None:
+            raise pickup_failure
+        raise ArmError('OBSERVATION_PATH_REJECTED', f'{len(rejected)} paths rejected; last: {rejected[-1]["error"]}')
 
     def _align(self, coarse_xy, sample):
         config, arm = self.config, self.arm
@@ -393,7 +535,8 @@ class PickPlace:
             self.arm.clock, self.canceled, lambda row: self.emit({"stage": "align_rgb", "event": "sample", **row}),
             distance=self.config.vision.observation_m, tolerance_px=self.config.vision.pixel_tolerance,
             max_corrections=self.config.vision.max_corrections, bands=self.config.vision.alignment_bands,
-            timeout=self.config.vision.timeout_s)
+            timeout=self.config.vision.timeout_s,
+            observation_yaw=yaw_of(self._stage_paths['observation'][-1]))
         return detection
 
     def _grasp_targets(self, observation, current_tcp):
@@ -438,14 +581,47 @@ class PickPlace:
             speed = profile.coarse_mm_s if distance > 10 else profile.fine_mm_s
             return self._move("align_correction", goal, deadline=deadline, speed=speed/1000.,
                               acceleration=profile.alignment_acceleration_mm_s2/1000.)
-        _, _, sample = align_rgb(sample, hand_eye, self.observe_rgb, move,
-                                  self.arm.clock, self.canceled,
-                                  lambda row: self.emit({'stage': 'align_rgb', 'event': 'sample', **row}),
-                                  distance=self.config.vision.observation_m,
-                                  tolerance_px=self.config.vision.pixel_tolerance,
-                                  max_corrections=self.config.vision.max_corrections,
-                                  bands=self.config.vision.alignment_bands)
-        obs, quality = self.measure_center(sample, hand_eye)
+        measured = None
+        if self.planned_observation_yaw is not None:
+            try:
+                if self.tracker.marker_id is None:
+                    self.observe_rgb(sample)
+                measured = self.measure_center(sample, hand_eye, attempts=1)
+            except ArmError as error:
+                if error.code not in {'MARKER_NOT_DETECTED', 'CAMERA_TIMEOUT', 'STALE_FRAME', 'INVALID_DEPTH',
+                                      'INVALID_DEPTH_ROI', 'INCONSISTENT_DEPTH', 'MARKER_UNSTABLE'}:
+                    raise
+                self.emit({'stage': 'depth_measurement', 'event': 'align_needed', 'error_code': error.code})
+        if measured is None:
+            _, _, sample = align_rgb(sample, hand_eye, self.observe_rgb, move,
+                                      self.arm.clock, self.canceled,
+                                      lambda row: self.emit({'stage': 'align_rgb', 'event': 'sample', **row}),
+                                      distance=self.config.vision.observation_m,
+                                      tolerance_px=self.config.vision.pixel_tolerance,
+                                      max_corrections=self.config.vision.max_corrections,
+                                      bands=self.config.vision.alignment_bands,
+                                      observation_yaw=yaw_of(self._stage_paths['observation'][-1]))
+            measured = self.measure_center(sample, hand_eye)
+        obs, quality = measured
+        if self.planned_route is not None:
+            with self.phase("plan_grasp") as details:
+                config = self.config
+                grasp = config.grasp
+                target = plan_target(obs.pose, sample[0], grasp.marker_to_pinch_m,
+                                     config.gripper.tcp_to_pinch_m, grasp.closing_axis_tcp,
+                                     grasp.yaw_adjustment_rad, flipped=self.planned_grasp_flip)
+                path = [sample[0], *cartesian_turn_waypoints(sample[0], target.pregrasp_tcp)]
+                if not self._pose_matches(sample[0], target.pregrasp_tcp):
+                    self.arm.check_path(path)
+                    self._preview_refined_chain(self._pregrasp_transit_steps(path[1:]))
+                else:
+                    path = path[:1]
+                self._stage_paths["pregrasp_transfer"] = path
+                details.update(pregrasp_tcp_m=target.pregrasp_tcp.tolist(), grasp_tcp_m=target.grasp_tcp.tolist(),
+                               depth_m=quality.depth_m, depth_spread_m=quality.temporal_range_m)
+            for label, goal, speed, acceleration in self._pregrasp_transit_steps(path[1:]):
+                self._move(label, goal, speed=speed, acceleration=acceleration)
+            return obs, target.grasp_tcp
         with self.phase("plan_grasp") as details:
             horizontal, target = select_target(self.arm, self.config, obs, sample)
             self._stage_paths['pregrasp_transfer'] = [sample[0], horizontal]
@@ -467,7 +643,7 @@ class PickPlace:
                     raise ArmError('MOTION_UNAUTHORIZED')
             actual, grasp = rotate_target(self.arm, self.config, target,
                                           lambda row: self.emit({'stage': 'pregrasp_rotation', **row}),
-                                          self._check_cancel, confirm=confirm_j7)
+                                          self._check_cancel, confirm=confirm_j7, flipped=self.planned_grasp_flip)
             details.update(actual_tcp_m=actual[0].tolist(), target_tcp_m=actual[0].tolist())
         return obs, grasp
 
@@ -493,8 +669,8 @@ class PickPlace:
             preview(frame, detection, tcp)
         return frame, detection
 
-    def measure_center(self, sample, hand_eye):
-        for attempt in range(3):
+    def measure_center(self, sample, hand_eye, *, attempts=3):
+        for attempt in range(attempts):
             frames = []
             try:
                 for _ in range(5):
@@ -509,7 +685,7 @@ class PickPlace:
                            'marker_yaw_rad': obs.yaw_rad})
                 return obs, quality
             except ArmError as error:
-                if attempt == 2 or error.code not in {'INVALID_DEPTH', 'INCONSISTENT_DEPTH', 'CAMERA_TIMEOUT', 'STALE_FRAME'}:
+                if attempt == attempts - 1 or error.code not in {'INVALID_DEPTH', 'INCONSISTENT_DEPTH', 'CAMERA_TIMEOUT', 'STALE_FRAME'}:
                     raise
                 self.emit({'stage': 'depth_measurement', 'event': 'retry', 'attempt': attempt+1, 'error_code': error.code})
 
@@ -544,8 +720,8 @@ class PickPlace:
                 arm.check_held()
                 before, before_frame = self._observe_held(closed, before_log)
                 goal = translated(closed[0], [0., 0., opts.lift_m])
-                raised = self._move("trial_lift_motion", goal, speed=config.motion.approach_speed_m_s,
-                                    check_held=True)
+                speed = self._preview_speed_limits.get('trial_lift', config.motion.approach_speed_m_s)
+                raised = self._move("trial_lift_motion", goal, speed=speed, check_held=True)
                 if rotation_error(closed[0], raised[0]) > opts.attitude_tolerance_rad:
                     raise ArmError("TRIAL_LIFT_UNVERIFIED", "attitude changed")
                 after, after_frame = self._observe_held(raised, after_log)
@@ -611,10 +787,12 @@ class PickPlace:
                 if arm.supervised and (self.confirm_motion is None or self.confirm_motion('trial_lift_motion', closed[0], goal) is not True):
                     raise ArmError('MOTION_UNAUTHORIZED')
                 monitor()
-                if profile.trial_mm_s / 1000. > self.config.motion.approach_speed_m_s:
+                speed = self._preview_speed_limits.get('trial_lift', profile.trial_mm_s / 1000.)
+                if speed > self.config.motion.approach_speed_m_s:
                     raise ArmError('SPEED_LIMIT', 'trial profile exceeds approach limit')
-                raised = arm.move_pose(goal, profile.trial_mm_s / 1000., monitor=monitor,
+                raised = arm.move_pose(goal, speed, monitor=monitor,
                                        acceleration=profile.approach_acceleration_mm_s2 / 1000.)
+                details['speed_m_s'] = speed
             if not self._pose_matches(raised[0], goal):
                 raise ArmError('TRIAL_LIFT_UNVERIFIED', 'target not reached')
             self.lift_completed = True
@@ -633,7 +811,8 @@ class PickPlace:
             return PickRecord(obs.marker_id, closed[0], np.linalg.solve(closed[0], obs.pose), raised[0],
                               arm.read_joint_angles(), gripper_mm, 'pregrasp_estimate')
 
-    def _pick(self):
+    def _pick(self, *, preflight_placement=False):
+        self._preview_speed_limits.clear()
         if not self.config.trial.enabled:
             raise ArmError("TRIAL_LIFT_REQUIRED")
         motion = self.config.motion
@@ -655,12 +834,20 @@ class PickPlace:
         self.arm._permission()
         self.arm._permission(gripper=True)
         self.arm._check_force()
-        self.arm.gripper_status()
+        gripper = self.arm.gripper_status()
+        if gripper["fault"] != 0:
+            raise ArmError("GRIPPER_FEEDBACK_INVALID", f"fault={gripper['fault']}")
+        if gripper["state"] != "stopped":
+            raise ArmError("GRIPPER_NOT_RELEASED", f"state={gripper['state']}")
         obs, target = self._pregrasp(gripper_needed=True)
         current = self.arm.read_tcp_pose()
         if target[2, 3] >= current[2, 3]:
             raise ArmError('GRASP_HEIGHT_INVALID')
         trial = translated(target, [0., 0., self.config.trial.lift_m])
+        if preflight_placement and self.arm.supervised:
+            with self.phase('placement_preflight') as details:
+                self._place_path(trial, target, np.linalg.solve(target, obs.pose), details=details,
+                                 preview_prefix=self._approach_steps(current, target, trial))
         transit_speed = motion.clearance_transit_m_s
         if (self.arm.supervised and transit_speed is not None
                 and current[2, 3] - target[2, 3] > motion.pregrasp_clearance_m + motion.position_tolerance_m):
@@ -718,32 +905,160 @@ class PickPlace:
                                            motion.release_speed_m_s)):
             raise ArmError("MOTION_SAFETY_UNCONFIGURED", "transfer and release limits are required")
 
-    def _place_path(self, start, record):
+    def _placement_geometry(self, start, pick_tcp, tcp_from_marker):
         self.check_placement_permission()
         config, motion = self.config, self.config.motion
         target_yaw = config.task.target_yaw_rad
         if target_yaw is None:
-            target_yaw = yaw_of(record.pick_tcp @ record.tcp_from_marker)
-        release = release_pose(record.pick_tcp, record.tcp_from_marker, config.task.target_xy_m,
+            target_yaw = yaw_of(pick_tcp @ tcp_from_marker)
+        release = release_pose(pick_tcp, tcp_from_marker, config.task.target_xy_m,
                                target_yaw, config.placement.offset_m)
         # Keep the carried object's reference geometry at or above the nominal
         # contact height until the separately checked final release segment.
         pre_release = at_z(release, release[2, 3] + motion.pregrasp_clearance_m)
-        if motion.transfer_height_m < max(start[2, 3], pre_release[2, 3]):
+        transfer_height = motion.transfer_height_m
+        if self.planned_route is not None:
+            transfer_height = float(self.planned_route["transfer_tcp_m"][2][3])
+        if transfer_height < max(start[2, 3], pre_release[2, 3]):
             raise ArmError("TRANSFER_HEIGHT_TOO_LOW")
-        lift = at_z(start, motion.transfer_height_m)
-        above = at_z(lift, motion.transfer_height_m)
+        lift_height = transfer_height if self.planned_route is None else float(self.planned_route["lift_tcp_m"][2][3])
+        lift = at_z(start, lift_height)
+        above = at_z(lift, transfer_height)
         above[:2, 3] = release[:2, 3]
-        rotated = at_z(release, motion.transfer_height_m)
+        rotated = at_z(release, transfer_height)
         retreat = at_z(release, release[2, 3] + motion.retreat_clearance_m)
-        contact = config.placement.offset_m < 0.
-        if self.arm.supervised:
-            self.arm.check_path([start, lift, above])
-            self.arm.check_path([rotated, pre_release, release], contact_last=contact)
+        combine_transfer = self.arm.supervised and motion.combine_transfer_motion
+        if combine_transfer:
+            planned_turn = self.planned_route["transfer_turn_rad"] if self.planned_route is not None else None
+            travel = cartesian_turn_waypoints(lift, rotated, preferred_yaw=planned_turn)
         else:
-            self.arm.check_path([start, lift, above, rotated, pre_release, release], contact_last=contact)
-        self.arm.check_path([release, retreat], contact_first=contact)
-        return lift, above, rotated, pre_release, release
+            travel = [above]
+        return lift, travel, rotated, pre_release, release, retreat
+
+    def _approach_steps(self, current, pick, trial):
+        motion = self.config.motion
+        profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
+        steps = []
+        if (motion.clearance_transit_m_s is not None and
+                current[2, 3] - pick[2, 3] > motion.pregrasp_clearance_m + motion.position_tolerance_m):
+            clearance = at_z(pick, pick[2, 3] + motion.pregrasp_clearance_m)
+            steps.append(('grasp_clearance', clearance, motion.clearance_transit_m_s,
+                          profile.lift_acceleration_mm_s2 / 1000.))
+        acceleration = profile.approach_acceleration_mm_s2 / 1000.
+        if self.config.trial.verification_mode == 'rgbd':
+            trial_speed, trial_acceleration = motion.approach_speed_m_s, motion.acceleration_m_s2
+        else:
+            trial_speed, trial_acceleration = profile.trial_mm_s / 1000., acceleration
+        steps.extend((('grasp_approach', pick, profile.approach_mm_s / 1000., acceleration),
+                      ('trial_lift', trial, trial_speed, trial_acceleration)))
+        return steps
+
+    def _placement_steps(self, geometry):
+        motion = self.config.motion
+        profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
+        lift, travel, rotated, pre_release, release, retreat = geometry
+        transfer_acc = profile.transfer_acceleration_mm_s2 / 1000.
+        lift_acc = profile.lift_acceleration_mm_s2 / 1000.
+        approach_acc = profile.approach_acceleration_mm_s2 / 1000.
+        steps = [('lift', lift, profile.lift_mm_s / 1000., lift_acc)]
+        steps.extend(('transfer', pose, profile.transfer_mm_s / 1000., transfer_acc) for pose in travel)
+        if not motion.combine_transfer_motion:
+            steps.extend(('rotate_at_transfer_height', pose, profile.transfer_mm_s / 1000., transfer_acc)
+                         for pose in cartesian_turn_waypoints(travel[-1], rotated))
+        steps.extend((('lower', pre_release, motion.clearance_transit_m_s or profile.approach_mm_s / 1000.,
+                       lift_acc if motion.clearance_transit_m_s is not None else approach_acc),
+                      ('release_height', release, motion.release_speed_m_s, motion.acceleration_m_s2),
+                      ('retreat', retreat, profile.lift_mm_s / 1000., lift_acc)))
+        return steps
+
+    def _pregrasp_transit_steps(self, poses):
+        motion = self.config.motion
+        profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
+        return [('pregrasp_transfer', pose, profile.transfer_mm_s / 1000.,
+                 profile.transfer_acceleration_mm_s2 / 1000.) for pose in poses]
+
+    def nominal_cycle(self, start, marker_xyz, marker_yaw, *, observation_path, alternate_grasp=False):
+        """Plan one phase sequence from the batch snapshot, without reading devices."""
+        cfg = self.config
+        motion = cfg.motion
+        profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
+        path = observation_path
+        camera_pose = path[-1]
+        marker = marker_pose(marker_xyz, marker_yaw)
+        options = [(flipped, plan_target(marker, camera_pose, cfg.grasp.marker_to_pinch_m, cfg.gripper.tcp_to_pinch_m,
+                               cfg.grasp.closing_axis_tcp, cfg.grasp.yaw_adjustment_rad, flipped=flipped))
+                   for flipped in ((False, True) if cfg.grasp.symmetric_180 else (False,))]
+        options.sort(key=lambda option: rotation_error(camera_pose, option[1].pregrasp_tcp))
+        flipped, target = options[-1] if alternate_grasp else options[0]
+        above = camera_pose.copy()
+        above[:2, 3] = target.pregrasp_tcp[:2, 3]
+        pick = target.grasp_tcp
+        trial = translated(pick, [0., 0., cfg.trial.lift_m])
+        transfer_acc = profile.transfer_acceleration_mm_s2 / 1000.
+        steps = [('observation', pose, profile.observation_mm_s / 1000., transfer_acc) for pose in path[1:]]
+        if self.planned_route is not None:
+            steps.extend(self._pregrasp_transit_steps(cartesian_turn_waypoints(camera_pose, target.pregrasp_tcp)))
+        else:
+            steps.extend(self._pregrasp_transit_steps([above]))
+            steps.extend(('pregrasp_rotation', pose, profile.transfer_mm_s / 1000., transfer_acc)
+                         for pose in cartesian_turn_waypoints(above, target.pregrasp_tcp))
+        steps.extend(self._approach_steps(target.pregrasp_tcp, pick, trial))
+        steps.extend(self._placement_steps(self._placement_geometry(trial, pick, np.linalg.solve(pick, marker))))
+        return yaw_of(camera_pose), flipped, steps
+
+    def _preview_refined_chain(self, steps):
+        initial_speeds = {stage: self._preview_speed_limits.get(stage, speed) for stage, _, speed, _ in steps}
+        speed_limits = self._preview_speed_limits.copy()
+        retries = {}
+        factors = (2. / 3., 1. / 3.)
+        while True:
+            self._check_cancel()
+            try:
+                self.arm.preview_cartesian_chain([
+                    (stage, pose, speed_limits.get(stage, speed), acc) for stage, pose, speed, acc in steps
+                ])
+            except ArmError as error:
+                if error.code != 'CONTROLLER_PREVIEW_REJECTED' or getattr(error, 'check_result', None) != 24:
+                    raise
+                stage = steps[error.step_index][0]
+                attempt = retries.get(stage, 0)
+                # Release has its own configured speed. A separate J7 turn uses a joint rate.
+                if stage in {'release_height', 'rotate_at_transfer_height'} or attempt == len(factors):
+                    raise
+                speed = initial_speeds[stage] * factors[attempt]
+                retries[stage] = attempt + 1
+                speed_limits[stage] = speed
+                self.emit({'stage': stage, 'event': 'controller_preview_speed_retry',
+                           'check_result': 24, 'retry_speed_mm_s': round(speed * 1000., 3)})
+            else:
+                self._check_cancel()
+                self._preview_speed_limits = speed_limits
+                return
+
+    def _place_path(self, start, pick_tcp, tcp_from_marker, *, details=None, preview_prefix=()):
+        geometry = self._placement_geometry(start, pick_tcp, tcp_from_marker)
+        lift, travel, rotated, pre_release, release, retreat = geometry
+        config = self.config
+        combine_transfer = self.arm.supervised and config.motion.combine_transfer_motion
+        if details is not None:
+            waypoints = [lift, *travel]
+            if not combine_transfer:
+                waypoints.append(rotated)
+            waypoints.extend((pre_release, release))
+            details.update(release_tcp_m=release.tolist(),
+                           combine_transfer_motion=combine_transfer,
+                           planned_tcp_m=[pose.tolist() for pose in waypoints])
+        contact = config.placement.offset_m < 0.
+        if self.arm.supervised and self.planned_observation_yaw is not None and not contact:
+            self._preview_refined_chain([*preview_prefix, *self._placement_steps(geometry)])
+        elif self.arm.supervised:
+            self.arm.check_path([start, lift, *travel])
+            self.arm.check_path([rotated, pre_release, release], contact_last=contact)
+            self.arm.check_path([release, retreat], contact_first=contact)
+        else:
+            self.arm.check_path([start, lift, *travel, rotated, pre_release, release], contact_last=contact)
+            self.arm.check_path([release, retreat], contact_first=contact)
+        return lift, travel, rotated, pre_release, release
 
     def validate_pick_record(self, record):
         if record.pose_source != 'observed':
@@ -771,7 +1086,7 @@ class PickPlace:
             if not self._pose_matches(relative, record.tcp_from_marker):
                 raise ArmError("PICK_RECORD_MARKER_POSE_MISMATCH")
             details.update(gripper_mm=gripper, actual_tcp_m=sample[0].tolist(), actual_joints_rad=joints.tolist())
-            self._place_path(sample[0], record)
+            self._place_path(sample[0], record.pick_tcp, record.tcp_from_marker)
 
     def _place(self, record, *, initialize):
         motion = self.config.motion
@@ -779,9 +1094,9 @@ class PickPlace:
             current = self.arm.read_settled_pose()[0]
             if not self._pose_matches(current, record.raised_tcp):
                 raise ArmError("PICK_RECORD_TCP_MISMATCH")
-            lift, above, rotated, pre_release, release = self._place_path(current, record)
-            details.update(actual_pick_tcp_z_m=float(record.pick_tcp[2, 3]), release_tcp_m=release.tolist(),
-                           planned_tcp_m=[pose.tolist() for pose in (lift, above, rotated, pre_release, release)])
+            details['actual_pick_tcp_z_m'] = float(record.pick_tcp[2, 3])
+            lift, travel, rotated, pre_release, release = self._place_path(
+                current, record.pick_tcp, record.tcp_from_marker, details=details)
         if initialize:
             with self.phase("initialize"):
                 self.arm.check_held()
@@ -793,16 +1108,19 @@ class PickPlace:
         self._move("lift", lift, check_held=True, speed=profile.lift_mm_s / 1000.,
                    acceleration=profile.lift_acceleration_mm_s2 / 1000.)
         if self.arm.supervised:
-            self._move("transfer", above, check_held=True, speed=profile.transfer_mm_s / 1000.,
-                       acceleration=profile.transfer_acceleration_mm_s2 / 1000.)
-            with self.phase("rotate_at_transfer_height"):
-                self.arm.rotate_j7(
-                    [rotated], self.emit, lambda: self._motion_watch(True),
-                    confirm=lambda start, goal: self.confirm_motion is not None
-                    and self.confirm_motion("rotate_at_transfer_height", start, goal),
-                )
+            self._stage_paths["transfer"] = [lift, *travel]
+            for waypoint in travel:
+                self._move("transfer", waypoint, check_held=True, speed=profile.transfer_mm_s / 1000.,
+                           acceleration=profile.transfer_acceleration_mm_s2 / 1000.)
+            if not motion.combine_transfer_motion:
+                with self.phase("rotate_at_transfer_height"):
+                    self.arm.rotate_j7(
+                        [rotated], self.emit, lambda: self._motion_watch(True),
+                        confirm=lambda start, goal: self.confirm_motion is not None
+                        and self.confirm_motion("rotate_at_transfer_height", start, goal),
+                    )
         else:
-            self._move("transfer", above, check_held=True)
+            self._move("transfer", travel[0], check_held=True)
             self._move("rotate_at_transfer_height", rotated, check_held=True)
         if self.arm.supervised:
             transit_speed = motion.clearance_transit_m_s
@@ -851,4 +1169,4 @@ class PickPlace:
             raise ArmError('AUTO_ONCE_REQUIRES_G2_TRIAL', 'requires supervised G2 trial configuration')
         if self.arm.supervised and self.config.task.target_yaw_rad is None:
             raise ArmError("TASK_TARGET_REQUIRED", "target.yaw_deg is required for supervised placement")
-        return self._place(self._pick(), initialize=False)
+        return self._place(self._pick(preflight_placement=True), initialize=False)

@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from simulation.placement_diagnostics import decompose
+from simulation.mujoco.placement_diagnostics import decompose
 
 
 class PlacementDiagnosticTests(unittest.TestCase):

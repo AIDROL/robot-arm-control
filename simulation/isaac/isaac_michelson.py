@@ -7,6 +7,7 @@ import signal
 import subprocess
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,14 +18,21 @@ parser.add_argument("--view", action="store_true", help="Independent smooth live
 parser.add_argument("--view-fps", type=float, default=60., help="Live viewport frame rate target")
 parser.add_argument("--camera-fps", type=float, default=15., help="Live camera preview publication rate")
 parser.add_argument("--preview-width", type=int, default=480, help="Live camera preview width")
-parser.add_argument("--stage", choices=("settle", "grip", "pick", "assembly", "full", "fat-bench"), default="full")
-parser.add_argument("--config", type=Path, default=ROOT/'configs/optical_setups/michelson_full.json')
+parser.add_argument("--stage", choices=("settle", "grip", "pick", "assembly", "full", "fat-bench"))
+layout_source = parser.add_mutually_exclusive_group()
+layout_source.add_argument('--config', type=Path)
+layout_source.add_argument('--problem', type=Path, help='Shared Michelson problem JSON')
+parser.add_argument('--snapshot', type=Path, help='Use a grouped Hik overhead.json with --problem')
+parser.add_argument('--part', type=int, action='append', help='Select an ID with --problem, repeat for multiple IDs')
 parser.add_argument("--component", choices=("lens_1", "pinhole", "lens_2", "beam_splitter", "mirror"), default="lens_1")
 parser.add_argument("--seconds", type=float, default=1.)
 parser.add_argument("--dt", type=float, default=.002)
 parser.add_argument("--resume", type=Path, help="Explicit development resume of a saved native five-component assembly")
 parser.add_argument("--feedback-actions", type=int, default=60, help="Bounded development feedback probe; default retains the original 60-action limit")
 args = parser.parse_args()
+args.stage = args.stage or ('assembly' if args.problem is not None else 'full')
+if (args.snapshot is not None or args.part) and args.problem is None:
+    parser.error('--snapshot and --part require --problem')
 if not 0 < args.dt <= 1 / 120:
     parser.error("--dt must be positive and no larger than 1/120 s")
 if not 1 <= args.feedback_actions <= 60:
@@ -33,7 +41,26 @@ if args.view_fps <= 0 or args.camera_fps <= 0 or args.preview_width < 160:
     parser.error("--view-fps and --camera-fps must be positive")
 from simulation.mujoco.fixed_mirror import ASSETS as FIXED_MIRROR_ASSETS, uses_fixed_fat
 
-requested_layout = json.loads(args.config.read_text())
+if args.problem is not None:
+    with TemporaryDirectory(prefix='isaac-michelson-') as temporary:
+        generated = Path(temporary) / 'configuration.json'
+        sim_python = os.environ.get('ROBOT_ARM_SIM_PYTHON') or str(ROOT / '.venv/bin/python')
+        command = [sim_python, '-m', 'scripts.plan_michelson_hardware', '--problem', str(args.problem.resolve()),
+                   '--write-isaac-config', str(generated)]
+        if args.snapshot is not None:
+            command.extend(('--snapshot', str(args.snapshot.resolve())))
+        for part in args.part or ():
+            command.extend(('--part', str(part)))
+        compiled = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        if compiled.returncode:
+            parser.error(compiled.stderr.strip())
+        configuration = generated.read_bytes()
+else:
+    configuration = (args.config or ROOT / 'configs/optical_setups/michelson_full.json').read_bytes()
+requested_layout = json.loads(configuration)
+bench_capture = requested_layout.get('bench_capture')
+if bench_capture is not None and args.stage not in {'settle', 'assembly'}:
+    parser.error('A bench capture supports --stage settle or --stage assembly')
 fixed_fat = uses_fixed_fat(requested_layout)
 standard_optics = fixed_fat and requested_layout.get('standard_optics_hardware')
 fixed_alignment = fixed_fat and requested_layout.get('fixed_fat_alignment') is not None
@@ -55,6 +82,8 @@ if fixed_alignment:
     sources += (("fixed_fat_feedback.py", "isaac"),)
 if standard_optics:
     sources += (("standard_optics.py", "mujoco"),)
+if bench_capture is not None and bench_capture.get('simulation_tool') is not None:
+    sources += (('g2_gripper.py', 'mujoco'),)
 (args.output / "source").mkdir()
 for name, backend in sources:
     (args.output / "source" / name).write_bytes((ROOT / "simulation" / backend / name).read_bytes())
@@ -69,13 +98,21 @@ if standard_optics:
         data = (ROOT / 'assets/standard_optics' / name).read_bytes()
         (args.output / 'source' / name).write_bytes(data)
         standard_assets[name] = hashlib.sha256(data).hexdigest()
-(args.output / "configuration.json").write_bytes(args.config.read_bytes())
+config_path = args.output / 'configuration.json'
+config_path.write_bytes(configuration)
+if args.problem is not None:
+    (args.output / 'input-problem.json').write_bytes(args.problem.read_bytes())
+    if args.snapshot is not None:
+        (args.output / 'input-overhead.json').write_bytes(args.snapshot.read_bytes())
+        image = args.snapshot.with_name('overhead.jpg')
+        if image.is_file():
+            (args.output / 'input-overhead.jpg').write_bytes(image.read_bytes())
 (args.output / "provenance.json").write_text(json.dumps({
     "source_sha256": {name: hashlib.sha256((ROOT / "simulation" / backend / name).read_bytes()).hexdigest() for name, backend in sources},
     "fat_asset_sha256": {name: hashlib.sha256((fat_assets / name).read_bytes()).hexdigest()
                          for name in asset_names},
     "standard_optics_asset_sha256": standard_assets,
-    "configuration_sha256": hashlib.sha256(args.config.read_bytes()).hexdigest(),
+    "configuration_sha256": hashlib.sha256(configuration).hexdigest(),
     "source_roles": "MuJoCo asset compiler / kinematics only; native PhysX dynamics, contacts, state and Isaac images",
     "mechanics": ("v4 fixed FAT CAD with four driven mirror axes" if fixed_alignment else
                    "v4 fixed FAT CAD assemblies with passive optics" if fixed_fat else
@@ -93,23 +130,26 @@ if os.environ.get('AIDROL_BACKEND_SITE_PACKAGES'):
 import numpy as np
 from simulation.isaac.isaac_michelson_backend import IsaacMechanics
 from simulation.isaac.isaac_michelson_control import Experiment, DOWN
+from simulation.mujoco.michelson_experiment import BASE_ATTRACTION_FORCE_N, load_layout
 
 result = {"success": False, "engine": "Isaac Sim 5.1 / PhysX", "stage": args.stage,
-          "started_from_empty_area": args.resume is None and args.stage != 'fat-bench',
+          "started_from_empty_area": bench_capture is None and args.resume is None and args.stage != 'fat-bench',
           "scope": "stage-specific acceptance; only stage=full includes assembly, FAT and fresh post-return optics",
-          "base_holding": "30 N contact-supported release attraction proxy, then ideal fixed joint at attained pose; no magnetic field simulation"}
+          "base_holding": f"{BASE_ATTRACTION_FORCE_N:g} N contact-supported release attraction proxy, then ideal fixed joint at attained pose; no magnetic field simulation"}
 if fixed_fat:
     result['mirror_mechanism'] = 'fixed_fat_v4'
     result['scope'] = 'Fixed FAT assembly, stage-specific acceptance'
     if args.stage == 'full':
         result['scope'] = ('Five-component assembly followed by four-axis fixed FAT detector feedback'
                            if fixed_alignment else 'Five-component assembly and as-placed optical measurement')
+if bench_capture is not None:
+    result.update(scope='Bench placement with measured staging poses and simulated geometry',
+                  bench_capture=bench_capture)
 started = time.monotonic()
 experiment = None
 live_process = None
 try:
-    from simulation.mujoco.michelson_experiment import load_layout
-    config, targets = load_layout(args.config)
+    config, targets = load_layout(config_path)
     if args.stage == 'fat-bench':
         config['staging_poses']={name:{'position_m':T[:3,3].tolist(),'quaternion_wxyz':__import__('scipy').spatial.transform.Rotation.from_matrix(T[:3,:3]).as_quat()[[3,0,1,2]].tolist()} for name,T in targets.items()}
         (args.output/'configuration.json').write_text(json.dumps(config,indent=2))
@@ -140,14 +180,23 @@ try:
                 raise RuntimeError("LIVE_VIEW_FIRST_FRAMES_TIMEOUT: see live-view.log")
             time.sleep(.05)
         result["live_display"] = "separate renderer; 100 ms display interpolation; native dynamics and control captures unchanged"
-    experiment.event("PREASSEMBLED_SIMULATION_BENCH" if args.stage == 'fat-bench' else "EMPTY_EXPERIMENT_AREA")
+    if bench_capture is not None:
+        experiment.event('MEASURED_BENCH_STAGING', marker_ids=mechanics.component_markers)
+    else:
+        experiment.event("PREASSEMBLED_SIMULATION_BENCH" if args.stage == 'fat-bench' else "EMPTY_EXPERIMENT_AREA")
     initial = {name: mechanics.site_pose(name + "_optical_axis")[:3, 3].tolist()
-               for name in ("lens_1", "pinhole", "lens_2", "beam_splitter", "mirror")}
+               for name in mechanics.component_markers}
     contacts = 0
     for i in range(round(args.seconds / mechanics.dt)):
         experiment.tick()
         contacts += len(mechanics.contacts)
-    experiment.move("clear staging view", np.array([0., .15, 1.12]), DOWN, 3.)
+    clear_rotation = DOWN
+    if bench_capture is not None and bench_capture.get('simulation_tool') is not None:
+        from scipy.spatial.transform import Rotation
+        current_R = Rotation.from_matrix(mechanics.site_pose('pinch_center')[:3, :3])
+        clear_rotation = min((DOWN, Rotation.from_euler('z', np.pi) * DOWN),
+                             key=lambda pose: (pose * current_R.inv()).magnitude())
+    experiment.move("clear staging view", np.array([0., .15, 1.12]), clear_rotation, 3.)
     observed = mechanics.capture("settled-global")
     positions = {name: mechanics.site_pose(name + "_optical_axis")[:3, 3].tolist()
                  for name in initial}
@@ -155,7 +204,7 @@ try:
                   contact_samples=contacts, detected_ids=sorted(observed), time_s=mechanics.time,
                   tcp_pose=mechanics.site_pose("pinch_center").tolist())
     # This accepts only the scene/settling gate, never assembly or optics.
-    scene_gate = bool(contacts and set(range(5)).issubset(observed)
+    scene_gate = bool(contacts and set(mechanics.component_markers.values()).issubset(observed)
                       and all(np.linalg.norm(np.array(initial[n]) - positions[n]) < .005 for n in initial))
     result["scene_gate_passed"] = scene_gate
     result["success"] = scene_gate if args.stage == "settle" else False
@@ -187,14 +236,20 @@ try:
         if not scene_gate:
             raise RuntimeError("SCENE_GATE_FAILED")
         inventory = mechanics.config["components"]
-        items = [item for item in inventory if item["id"] == args.component] if args.stage in ("grip", "pick") else inventory
-        for component in items:
-            marker = inventory.index(component)
-            experiment.placement(component["id"], marker, grip_only=args.stage == "grip")
+        if bench_capture is not None:
+            assembly_order = bench_capture['assembly_order']
+        elif args.stage in ('grip', 'pick'):
+            assembly_order = [args.component]
+        else:
+            assembly_order = [item['id'] for item in inventory]
+        for name in assembly_order:
+            experiment.placement(name, mechanics.component_markers[name], grip_only=args.stage == 'grip',
+                                 staged_observations=observed if bench_capture is not None else None)
             if args.stage != "grip":
                 experiment.active = None
-                experiment.move("clear staging view", np.array([0., .15, 1.12]), DOWN, 3.)
-        experiment.event("GRIP_GATE_COMPLETE" if args.stage == "grip" else "ASSEMBLY_GATE_COMPLETE", components=len(items))
+                if bench_capture is None:
+                    experiment.move("clear staging view", np.array([0., .15, 1.12]), DOWN, 3.)
+        experiment.event("GRIP_GATE_COMPLETE" if args.stage == "grip" else "ASSEMBLY_GATE_COMPLETE", components=len(assembly_order))
         result["success"] = all(p["success"] for p in experiment.placements)
         if args.stage == "full" and result["success"]:
             result["success"] = False

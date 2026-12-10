@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from simulation.isaac_michelson_control import Experiment
+from simulation.isaac.isaac_michelson_control import Experiment
 
 
 class SocketMonitorTests(unittest.TestCase):

@@ -2,7 +2,7 @@ from pathlib import Path
 import unittest
 import cv2
 import numpy as np
-from simulation.isaac_michelson_control import detect_side_markers, upright_marker_rotation
+from simulation.isaac.isaac_michelson_control import detect_side_markers, upright_marker_rotation
 
 
 class SideShadowTests(unittest.TestCase):

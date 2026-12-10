@@ -5,8 +5,8 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from simulation import line_assembly as scene
-from simulation.task_space_control import CartesianController, Phase
+from simulation.mujoco import line_assembly as scene
+from simulation.mujoco.task_space_control import CartesianController, Phase
 
 
 class PrecisionControlTests(unittest.TestCase):

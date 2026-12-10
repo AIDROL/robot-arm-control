@@ -4,6 +4,8 @@ import json
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
+from simulation.mujoco.michelson_experiment import BASE_ATTRACTION_FORCE_N
+from simulation.mujoco.g2_gripper import jaw_angle
 from simulation.mujoco.task_space_control import progress, clamp_norm
 
 
@@ -17,6 +19,22 @@ def upright_marker_rotation(points):
     along_y = points[0] - points[3] + points[1] - points[2]
     axis = along_x[:2] + np.array([along_y[1], -along_y[0]])
     return Rotation.from_euler("z", np.arctan2(axis[1], axis[0])).as_matrix()
+
+
+def bench_grasp(body, geometry):
+    body_R = Rotation.from_matrix(body[:3, :3])
+    marker_R = body_R * Rotation.from_euler('z', geometry['marker_yaw_in_body_deg'], degrees=True)
+    marker = body[:3, 3] + body_R.apply(geometry['marker_in_body_m'])
+    pinch = marker + marker_R.apply(geometry['marker_to_pinch_m'])
+    rotation = marker_R * Rotation.from_euler('z', geometry['grasp_yaw_adjustment_deg'], degrees=True)
+    return marker, pinch, rotation * Rotation.from_euler('x', np.pi)
+
+
+def bench_observation(marker, rotation, observation_z, hand_eye):
+    camera_offset = rotation.apply(hand_eye[:3, 3])
+    optical_axis = rotation.apply(hand_eye[:3, 2])
+    depth = (marker[2] - observation_z - camera_offset[2]) / optical_axis[2]
+    return marker - camera_offset - depth * optical_axis, depth
 
 
 def detect_side_markers(rgb, diagnostics=None):
@@ -56,12 +74,13 @@ class Experiment:
         self.socket_telemetry = []
         self.monitor_socket = False
         self.metrics = None
-        self.component_names = {item["id"] for item in self.sim.config["components"]}
+        self.component_names = set(self.sim.component_markers)
         roots = self.component_names | {"link_base"}
         if not self.sim.fixed_fat:
             roots.add("fat")
         self.root_names = {self.m.body(name).id: name for name in roots}
-        self.pads = {self.m.geom(f"{s}_finger_pad_{i}").id: s for s in ("left", "right") for i in (1, 2)}
+        self.pads = {geom: name.split('_', 1)[0] for geom in range(self.m.ngeom)
+                     if (name := self.m.geom(geom).name).startswith(('left_finger_pad_', 'right_finger_pad_'))}
         self.table = self.m.geom("workbench").id
         self.unsafe = []
         self.jacp, self.jacr = np.zeros((3, self.m.nv)), np.zeros((3, self.m.nv))
@@ -149,8 +168,7 @@ class Experiment:
                         pad_forces[self.pads[pad]] += force
             engagement = self.engagement() if self.active == "fat" else set()
             z = self.sim.body_poses[self.m.body(self.active).id][2, 3]
-            link = self.sim.body_poses[self.m.body("link7").id]
-            tcp_position = link[:3, 3] + link[:3, :3] @ np.array([0., 0., .14])
+            tcp_position = self.d.site_xpos[self.tcp]
             gap = np.linalg.norm(self.sim.body_poses[self.m.body(self.active).id][:3, 3] - tcp_position)
             self.contact_telemetry.append((self.sim.time, self.phase, self.active,
                 pad_forces["left"], pad_forces["right"], self.force(self.active, self.table),
@@ -204,7 +222,9 @@ class Experiment:
 
     def move(self, label, goal, orientation, duration=2., grip=None, wait=True, support_stop=False,
              position_tolerance=.0005, orientation_tolerance=np.deg2rad(.5)):
-        self.event(label, commanded_position_m=np.asarray(goal).tolist())
+        bench = self.sim.config.get('bench_capture') or {}
+        duration /= bench.get('air_speed_scale', {}).get(label.partition(': ')[2], 1.)
+        self.event(label, commanded_position_m=np.asarray(goal).tolist(), planned_duration_s=duration)
         start = self.sim.site_pose("pinch_center")
         start_R = Rotation.from_matrix(start[:3, :3])
         delta = (orientation * start_R.inv()).as_rotvec()
@@ -289,15 +309,14 @@ class Experiment:
                 stable = 0
         raise RuntimeError('FIXED_DETECTOR_RELEASE_DID_NOT_CLEAR')
 
-    def placement(self, name, marker, grip_only=False):
+    def placement(self, name, marker, grip_only=False, *, staged_observations=None):
         self.active = name
         self.metrics = {"max_lift_m": 0., "carrying_samples": 0, "bilateral_samples": 0,
                         "initial_z_m": float(self.sim.body_poses[self.m.body(name).id][2, 3])}
-        observed = self.sim.capture("before-" + name)
+        observed = self.sim.capture("before-" + name) if staged_observations is None else staged_observations
         if marker not in observed:
             raise RuntimeError("FRESH_PICKUP_MARKER_MISSING:" + name)
-        # Staged modules have the documented 0 rad slot orientation. Position
-        # comes from image PnP; the known supporting plane defines resting Z.
+        # The overhead image supplies XY and heading; the supporting plane supplies resting Z.
         pickup = observed[marker][:3, 3].copy()
         target = self.sim.targets[name]
         pickup[2] = target[2, 3]
@@ -308,28 +327,85 @@ class Experiment:
         from simulation.mujoco import wrist_camera
         from simulation.mujoco.housing_profile import STL
         coarse = observed[marker].copy()
-        coarse[:3, :3] = np.eye(3)
-        pregrasp = grasp + [0., 0., .13]
+        pickup_rotation = DOWN
+        bench = self.sim.config.get('bench_capture')
+        measured_staging = bench is not None
+        geometry = (bench or {}).get('part_geometry', {}).get(name)
+        tool = (bench or {}).get('simulation_tool')
+        open_grip, closed_grip = 0., 120.
         marker_world = pickup + [0., 0., STL.top_z]
-        camera_position = pregrasp + DOWN.apply(wrist_camera.POSITION - [0., 0., .14])
-        forward = DOWN.apply(wrist_camera.E_FROM_D[:3, 2])
-        distance = float(forward @ (marker_world - camera_position))
-        # The taller v4 support stack reduces the overhead reach margin. A
-        # 305 mm stand-off remains inside the wrist sensor depth range.
-        pregrasp_depth = .305 if self.sim.fixed_fat else wrist_camera.PREGRASP_DEPTH_M
-        pregrasp[2] += (pregrasp_depth - distance) / -forward[2]
-        self.move(name + ": pregrasp", pregrasp, DOWN, 3., grip=0.)
+        place_grasp = target[:3, 3] + [0., 0., .0381]
+        if tool is not None:
+            open_grip = jaw_angle(geometry['open_mm']) / .00333
+            closed_grip = jaw_angle(geometry['close_mm']) / .00333
+            base_position = self.m.body('link_base').pos
+            base_z = base_position[2]
+            observation_z = base_z + tool['observation_tcp_z_mm'] / 1000.
+            hand_eye = np.asarray(tool['T_tcp_from_camera'])
+        if measured_staging:
+            current = Rotation.from_matrix(self.sim.site_pose('pinch_center')[:3, :3])
+            if geometry is not None:
+                marker_world, grasp, aligned = bench_grasp(coarse, geometry)
+                _, place_grasp, placed_R = bench_grasp(target, geometry)
+            else:
+                aligned = Rotation.from_matrix(coarse[:3, :3]) * DOWN
+            half_turn = Rotation.from_euler('z', np.pi)
+            opposite = half_turn * aligned
+            if tool is not None:
+                candidates = [(rotation, *bench_observation(marker_world, rotation, observation_z, hand_eye))
+                              for rotation in (aligned, opposite)]
+                pickup_rotation, pregrasp, depth = min(candidates, key=lambda candidate:
+                    np.linalg.norm(candidate[1][:2] - base_position[:2]))
+            else:
+                pickup_rotation = min((aligned, opposite), key=lambda candidate: (candidate * current.inv()).magnitude())
+            if pickup_rotation is opposite:
+                placed_R = half_turn * placed_R
+        else:
+            coarse[:3, :3] = np.eye(3)
+        if tool is not None:
+            transfer_z = base_z + tool['transfer_tcp_z_mm'] / 1000.
+            retreat_z = place_grasp[2] + tool['retreat_clearance_mm'] / 1000.
+            if not wrist_camera.MIN_DEPTH_M <= depth < wrist_camera.MAX_DEPTH_M:
+                raise RuntimeError(f'WRIST_OBSERVATION_DEPTH_OUT_OF_RANGE:{name}:{depth:.3f}m')
+            start = self.sim.site_pose('pinch_center')
+            if start[2, 3] < observation_z - .001:
+                up = np.r_[start[:2, 3], observation_z]
+                self.move(name + ': observation clearance', up, Rotation.from_matrix(start[:3, :3]), 2., grip=open_grip)
+        else:
+            pregrasp = grasp + [0., 0., .13]
+            retreat_z = target[2, 3] + .25
+            transfer_z = place_grasp[2] + lift_clearance
+            camera_position = pregrasp + pickup_rotation.apply(wrist_camera.POSITION - [0., 0., .14])
+            forward = pickup_rotation.apply(wrist_camera.E_FROM_D[:3, 2])
+            distance = float(forward @ (marker_world - camera_position))
+            pregrasp_depth = .305 if self.sim.fixed_fat else wrist_camera.PREGRASP_DEPTH_M
+            pregrasp[2] += (pregrasp_depth - distance) / -forward[2]
+        # Wrist refinement uses the achieved camera pose, so the observation
+        # may settle a few millimetres from the nominal optical-axis target.
+        self.move(name + ": pregrasp", pregrasp, pickup_rotation, 3., grip=open_grip,
+                  position_tolerance=.003 if tool is not None else .0005)
         rgb, depth, K, W_C = self.sim.capture_sensor("wrist_rgbd", name + "-wrist", depth=True)
-        fine, overlay = wrist_camera.refine(rgb, depth, K, W_C, coarse, marker, self.sim.time, STL)
+        fine, overlay = wrist_camera.refine(rgb, depth, K, W_C, coarse, marker, self.sim.time, STL,
+                                            marker_in_body=geometry['marker_in_body_m'] if geometry else None)
         import cv2
         cv2.imwrite(str(self.sim.output / (name + "-wrist-detection.png")), overlay)
         (self.sim.output / (name + "-wrist.json")).write_text(json.dumps(fine, indent=2))
         if not fine["valid"]:
             raise RuntimeError("ISAAC_WRIST_REFINEMENT_FAILED:" + fine["reason"])
         grasp += np.asarray(fine["T_world_object"])[:3, 3] - pickup
-        self.move(name + ": approach", grasp, DOWN, 2.)
-        self.move(name + ": close", grasp, DOWN, 1.5, grip=120., wait=False)
-        self.move(name + ": lift", grasp + [0., 0., lift_clearance], DOWN, 3.)
+        if tool is not None:
+            self.move(name + ': align above grasp', np.r_[grasp[:2], observation_z], pickup_rotation, 1.5)
+            self.event('BENCH_GRASP_TARGET', component=name, marker_id=marker,
+                       tcp_z_in_base_mm=float((grasp[2] - base_z) * 1000.),
+                       marker_to_pinch_mm=(np.asarray(geometry['marker_to_pinch_m']) * 1000.).tolist())
+        self.move(name + ": approach", grasp, pickup_rotation, 2.)
+        self.move(name + ": close", grasp, pickup_rotation, 1.5, grip=closed_grip, wait=False)
+        if tool is not None:
+            self.move(name + ': trial lift', grasp + [0., 0., .03], pickup_rotation, 1.2)
+            if self.pads_on(name) != {'left', 'right'} or self.force(name, self.table) > .02:
+                raise RuntimeError('BENCH_TRIAL_LIFT_UNVERIFIED:' + name)
+        lift_z = grasp[2] + lift_clearance if tool is None else transfer_z
+        self.move(name + ": lift", np.r_[grasp[:2], lift_z], pickup_rotation, 3.)
         if grip_only:
             self.hold(.5)
             settled = {} if self.sim.fixed_fat else self.check_transmission()
@@ -339,11 +415,12 @@ class Experiment:
                       "success": bool(self.metrics["max_lift_m"] > .1 and fraction > .8)}
             self.placements.append(report)
             return report
-        self.move(name + ": transfer", target[:3, 3] + [0., 0., .0381 + lift_clearance], placed_R, 4.5)
-        self.move(name + ": lower", target[:3, 3] + [0., 0., .0361], placed_R, 3., support_stop=True)
+        self.move(name + ": transfer", np.r_[place_grasp[:2], transfer_z], placed_R, 4.5)
+        release_goal = place_grasp if tool is not None else place_grasp - [0., 0., .002]
+        self.move(name + ": lower", release_goal, placed_R, 3., support_stop=True)
         self.seat(name, placed_R)
         self.sim.magnets.add(name)
-        self.event("MAGNET_FORCE_ENABLED", component=name, downward_force_N=30.,
+        self.event("MAGNET_FORCE_ENABLED", component=name, downward_force_N=BASE_ATTRACTION_FORCE_N,
                    scope="contact-supported release attraction proxy, not a magnetic field model")
         if self.sim.fixed_fat and name == 'beam_splitter':
             self.release_fixed_detector()
@@ -355,18 +432,36 @@ class Experiment:
             self.grip_value = float(np.clip(measured_grip / .00333, 0., 255.))
             self.sim.grip(self.grip_value)
             self.move(name + ": release", self.sim.site_pose("pinch_center")[:3, 3], placed_R,
-                      1.5, grip=0., wait=False)
-        self.move(name + ": retreat", target[:3, 3] + [0., 0., .25], placed_R, 2.5)
+                      1.5, grip=open_grip, wait=False)
+        self.move(name + ": retreat", np.r_[place_grasp[:2], retreat_z], placed_R, 2.5)
         self.hold(.3)
         actual = self.sim.body_poses[self.m.body(name).id]
         xy = float(np.linalg.norm(actual[:2, 3] - target[:2, 3]))
         tilt = float(np.arccos(np.clip(actual[2, 2], -1., 1.)))
         orientation_error = Rotation.from_matrix(target[:3, :3].T @ actual[:3, :3]).as_rotvec()
+        orientation_ok = not measured_staging or np.linalg.norm(orientation_error) < np.deg2rad(5.)
         bilateral = self.metrics["bilateral_samples"] / max(1, self.metrics["carrying_samples"])
         record = {"id": name, **self.metrics, "bilateral_fraction": bilateral,
                   "xy_error_m": xy, "tilt_rad": tilt, "actual_pose": actual.tolist(),
                   "orientation_error_rotvec_rad": orientation_error.tolist(),
-                  "success": bool(xy < .010 and tilt < np.deg2rad(5.) and self.metrics["max_lift_m"] > .1 and bilateral > .8)}
+                  "success": bool(xy < .010 and tilt < np.deg2rad(5.) and orientation_ok
+                                  and self.metrics["max_lift_m"] > .1 and bilateral > .8)}
+        if tool is not None:
+            world_from_base = self.sim.body_poses[self.m.body('link_base').id]
+            base_from_world = np.linalg.inv(world_from_base)
+
+            def base_tcp(position, rotation):
+                world_from_tcp = np.eye(4)
+                world_from_tcp[:3, :3] = rotation.as_matrix()
+                world_from_tcp[:3, 3] = position
+                return (base_from_world @ world_from_tcp).tolist()
+
+            record['route'] = {
+                'observation_tcp_m': base_tcp(pregrasp, pickup_rotation),
+                'lift_tcp_m': base_tcp(np.r_[grasp[:2], lift_z], pickup_rotation),
+                'transfer_tcp_m': base_tcp(np.r_[place_grasp[:2], transfer_z], placed_R),
+                'transfer_turn_rad': float((placed_R * pickup_rotation.inv()).as_rotvec()[2]),
+            }
         self.placements.append(record)
         self.event("PLACEMENT_EVALUATED", **record)
         if not record["success"]:

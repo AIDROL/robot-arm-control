@@ -4,22 +4,22 @@ from unittest.mock import patch
 import mujoco
 import numpy as np
 
-from simulation.timing import SimulationPacer,positive_speed
+from simulation.mujoco.timing import SimulationPacer,positive_speed
 
 
 class TimingTests(unittest.TestCase):
     def test_four_times_speed_scales_wall_deadline(self):
-        with patch('simulation.timing.time.monotonic',side_effect=[10.,10.1]),patch('simulation.timing.time.sleep') as sleep:
+        with patch('simulation.mujoco.timing.time.monotonic',side_effect=[10.,10.1]),patch('simulation.mujoco.timing.time.sleep') as sleep:
             SimulationPacer(100.,speed=4).wait(102.)
             self.assertAlmostEqual(sleep.call_args.args[0],.4)
 
     def test_slow_motion_scales_wall_deadline(self):
-        with patch('simulation.timing.time.monotonic',side_effect=[10.,10.1]),patch('simulation.timing.time.sleep') as sleep:
+        with patch('simulation.mujoco.timing.time.monotonic',side_effect=[10.,10.1]),patch('simulation.mujoco.timing.time.sleep') as sleep:
             SimulationPacer(100.,speed=.5).wait(101.)
             self.assertAlmostEqual(sleep.call_args.args[0],1.9)
 
     def test_late_rendering_and_headless_execution_do_not_wait(self):
-        with patch('simulation.timing.time.monotonic',side_effect=[10.,11.,10.]),patch('simulation.timing.time.sleep') as sleep:
+        with patch('simulation.mujoco.timing.time.monotonic',side_effect=[10.,11.,10.]),patch('simulation.mujoco.timing.time.sleep') as sleep:
             SimulationPacer(100.,speed=4).wait(102.)
             SimulationPacer(100.,speed=4,enabled=False).wait(102.)
             sleep.assert_not_called()
@@ -34,7 +34,7 @@ class TimingTests(unittest.TestCase):
           <geom type="capsule" size=".02" fromto="0 0 0 0 0 -.3" mass=".1"/>
           </body></worldbody></mujoco>''')
         results=[]
-        with patch('simulation.timing.time.monotonic',return_value=0),patch('simulation.timing.time.sleep'):
+        with patch('simulation.mujoco.timing.time.monotonic',return_value=0),patch('simulation.mujoco.timing.time.sleep'):
             for speed in (.5,4.):
                 data=mujoco.MjData(model);data.qpos[0]=.4
                 pacer=SimulationPacer(data.time,speed)

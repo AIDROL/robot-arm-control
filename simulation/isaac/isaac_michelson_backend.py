@@ -21,7 +21,7 @@ from isaacsim.sensors.camera import Camera
 from pxr import Gf, PhysxSchema, PhysicsSchemaTools, Sdf, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
 from simulation.mujoco.fixed_mirror import uses_fixed_fat
-from simulation.mujoco.michelson_experiment import load_layout, make_scene
+from simulation.mujoco.michelson_experiment import BASE_ATTRACTION_FORCE_N, load_layout, make_scene
 
 
 def quat(rotation):
@@ -50,10 +50,13 @@ class IsaacMechanics:
             raise ValueError("config and targets must be supplied together")
         self.config, self.targets = load_layout() if config is None else (config, targets)
         self.fixed_fat = uses_fixed_fat(self.config)
+        capture = self.config.get('bench_capture')
+        self.component_markers = ({item['id']: index for index, item in enumerate(self.config['components'])}
+                                  if capture is None else capture['marker_ids'])
         self.articulation_names = ("link_base",) if self.fixed_fat else ("link_base", "mirror", "fat")
         if self.fixed_fat and self.config.get('fixed_fat_alignment') is not None:
             from simulation.mujoco.fixed_mirror import MIRRORS
-            self.articulation_names += MIRRORS
+            self.articulation_names += tuple(name for name in MIRRORS if name in self.component_markers)
         self.model = make_scene(self.config, self.targets)
         self.data = mujoco.MjData(self.model)
         mujoco.mj_kinematics(self.model, self.data)
@@ -119,6 +122,9 @@ class IsaacMechanics:
         for name, (articulation, index) in self.joint_handles.items():
             joint = self.model.joint(name).id
             value = float(home[self.model.jnt_qposadr[joint]])
+            if (self.config.get('bench_capture', {}).get('simulation_tool') is not None
+                    and name.startswith(('left_', 'right_'))):
+                value = float(np.clip(value, *self.model.jnt_range[joint]))
             articulation.set_joint_positions(np.array([[value]]), joint_indices=np.array([index]))
             if name.startswith("joint") or name.endswith("driver_joint"):
                 articulation.set_joint_position_targets(np.array([[value]]), joint_indices=np.array([index]))
@@ -478,7 +484,7 @@ class IsaacMechanics:
             else:
                 raise ValueError(f"Unsupported active mechanical equality {e}: {kind}")
         self.latches = {}
-        for name in ("lens_1", "pinhole", "lens_2", "beam_splitter", "mirror"):
+        for name in self.component_markers:
             body = m.body(name).id
             T = self.owner_transforms[body]
             latch = self._joint(f"/World/Joints/{name}_base_latch", None, self.body_paths[body],
@@ -517,7 +523,7 @@ class IsaacMechanics:
             T = self.body_poses[body]
             base = self.model.geom(f"{name}_magnetic_base").pos
             point = (T @ np.r_[base, 1.])[:3]
-            self.rigid.apply_forces_and_torques_at_pos(forces=np.array([[0., 0., -30.]]),
+            self.rigid.apply_forces_and_torques_at_pos(forces=np.array([[0., 0., -BASE_ATTRACTION_FORCE_N]]),
                 positions=np.array([point]), indices=np.array([self.rigid_ids.index(body)]), is_global=True)
         for name, reference in self.stiction_reference.items():
             if name not in self.joint_handles:
@@ -688,11 +694,12 @@ class IsaacMechanics:
         detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), params)
         corners, ids, _ = detector.detectMarkers(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
         observed = {}
+        components = {marker: name for name, marker in self.component_markers.items()}
         h = .024 / 2
         square = np.array([[-h, h, 0.], [h, h, 0.], [h, -h, 0.], [-h, -h, 0.]])
         if ids is not None:
             for marker, pixels in zip(ids.flatten(), corners):
-                if marker > 4 and marker != 20:
+                if marker not in components and (self.fixed_fat or marker != 20):
                     continue
                 ok, rv, tv = cv2.solvePnP(square, pixels.reshape(4, 2).astype(float), self.K,
                                          np.zeros(5), flags=cv2.SOLVEPNP_ITERATIVE)
@@ -703,13 +710,15 @@ class IsaacMechanics:
                 # A resting module's support plane is a calibration input,
                 # not simulator object truth. It avoids the severe depth /
                 # tilt ambiguity of a distant 24 mm monocular marker.
-                if marker == 20:
-                    if self.fixed_fat:
-                        continue
+                fat_marker = marker == 20 and marker not in components
+                if fat_marker:
                     plane_z = .805 + .105 + .00017
+                    marker_geometry = None
                 else:
-                    component = self.config["components"][marker]["id"]
-                    plane_z = self.targets[component][2, 3] + .05235
+                    component = components[marker]
+                    marker_geometry = self.config.get('bench_capture', {}).get('part_geometry', {}).get(component)
+                    marker_z = marker_geometry['marker_in_body_m'][2] if marker_geometry else .05235
+                    plane_z = self.targets[component][2, 3] + marker_z
                 world_corners = []
                 for u, v in pixels.reshape(4, 2):
                     ray = self.W_C[:3, :3] @ np.linalg.solve(self.K, [u, v, 1.])
@@ -721,7 +730,11 @@ class IsaacMechanics:
                 from simulation.isaac.isaac_michelson_control import upright_marker_rotation
                 pose = np.eye(4)
                 pose[:3, :3] = upright_marker_rotation(points)
-                offset = [.005057254,-.007274999,.10517] if marker == 20 else [0.,0.,.05235]
+                offset = [.005057254,-.007274999,.10517] if fat_marker else [0.,0.,.05235]
+                if marker_geometry is not None:
+                    correction = Rotation.from_euler('z', 90. - marker_geometry['marker_yaw_in_body_deg'], degrees=True)
+                    pose[:3, :3] = pose[:3, :3] @ correction.as_matrix()
+                    offset = marker_geometry['marker_in_body_m']
                 pose[:3, 3] = points.mean(axis=0) - pose[:3,:3] @ offset
                 observed[int(marker)] = pose
         (self.output / f"{label}-vision.json").write_text(json.dumps({

@@ -5,7 +5,7 @@ import unittest
 import mujoco
 import numpy as np
 
-from simulation.hollow_mount import HousingDimensions, make_preview, socket_centres, verify
+from simulation.mujoco.hollow_mount import HousingDimensions, make_preview, socket_centres, verify
 
 
 class HollowMountTests(unittest.TestCase):

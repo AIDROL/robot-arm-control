@@ -3,7 +3,7 @@ import unittest
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
-from simulation.michelson_experiment import load_layout, make_scene
+from simulation.mujoco.michelson_experiment import load_layout, make_scene
 from simulation.michelson_assembly_optics import ROLES, from_state, from_poses
 
 

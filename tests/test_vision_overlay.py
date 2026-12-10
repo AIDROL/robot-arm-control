@@ -1,8 +1,8 @@
 import unittest
 import cv2
 import numpy as np
-from simulation.vision_overlay import annotate
-from simulation.global_camera import DICTIONARY
+from simulation.mujoco.vision_overlay import annotate
+from simulation.mujoco.global_camera import DICTIONARY
 
 
 class VisionOverlayTests(unittest.TestCase):

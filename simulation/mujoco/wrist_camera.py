@@ -31,7 +31,8 @@ def add_camera(spec):
         name='wrist_rgbd', pos=POSITION, xyaxes=[*right, *up], fovy=RGB_VERTICAL_FOV_DEG)
 
 
-def refine(rgb, depth, K, world_from_camera, coarse, marker_id, timestamp, geometry=profiles.PROXY):
+def refine(rgb, depth, K, world_from_camera, coarse, marker_id, timestamp, geometry=profiles.PROXY,
+           *, marker_in_body=None):
     from .global_camera import DICTIONARY, TOP_Z
     failure = {"valid": False, "frame_id": "world", "timestamp": timestamp,
                "source_camera": "wrist_rgbd"}
@@ -78,7 +79,8 @@ def refine(rgb, depth, K, world_from_camera, coarse, marker_id, timestamp, geome
         return {**failure, 'reason': 'INVALID_DEPTH'}, overlay
     marker_world = world_from_camera[:3, :3] @ (ray * zcentre) + world_from_camera[:3, 3]
     T = np.array(coarse, copy=True)
-    T[:3, 3] = marker_world - T[:3, :3] @ np.array([0, 0, geometry.top_z])
+    offset = np.array([0., 0., geometry.top_z]) if marker_in_body is None else np.asarray(marker_in_body)
+    T[:3, 3] = marker_world - T[:3, :3] @ offset
     delta = float(np.linalg.norm(T[:3, 3] - coarse[:3, 3]))
     cv2.circle(overlay, tuple(np.rint(centre).astype(int)), 5, (0, 0, 255), 2)
     return {**failure, 'valid': delta <= .020,

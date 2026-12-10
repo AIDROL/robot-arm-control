@@ -5,8 +5,8 @@ from unittest.mock import patch
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from simulation.task_space_control import CartesianController, Phase
-from simulation.vision_pick_place import PlacementController
+from simulation.mujoco.task_space_control import CartesianController, Phase
+from simulation.mujoco.vision_pick_place import PlacementController
 
 
 class SettlingTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class SettlingTests(unittest.TestCase):
     def test_stationary_tcp_without_support_does_not_release_and_times_out(self):
         c = self.controller()
         state = SimpleNamespace(contact=[], ncon=0, time=1.)
-        with patch('simulation.vision_pick_place.mujoco.mj_objectVelocity'), \
+        with patch('simulation.mujoco.vision_pick_place.mujoco.mj_objectVelocity'), \
                 patch.object(CartesianController, 'advance') as advance:
             c.advance(state)
             self.assertFalse(c.seating_confirmed)
@@ -38,8 +38,8 @@ class SettlingTests(unittest.TestCase):
         state = SimpleNamespace(contact=[SimpleNamespace(geom1=1, geom2=2)], ncon=1, time=1.)
         def contact_force(model, data, index, out):
             out[0] = .4
-        with patch('simulation.vision_pick_place.mujoco.mj_objectVelocity'), \
-                patch('simulation.vision_pick_place.mujoco.mj_contactForce', side_effect=contact_force), \
+        with patch('simulation.mujoco.vision_pick_place.mujoco.mj_objectVelocity'), \
+                patch('simulation.mujoco.vision_pick_place.mujoco.mj_contactForce', side_effect=contact_force), \
                 patch.object(CartesianController, 'advance') as advance:
             c.advance(state)
             advance.assert_not_called()

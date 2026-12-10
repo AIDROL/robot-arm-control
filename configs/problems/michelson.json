@@ -1,0 +1,198 @@
+{
+  "schema_version": "michelson-problem-v1",
+  "simulation_layout": "../optical_setups/michelson_fixed_fat.json",
+  "assembly_order": [
+    22,
+    21,
+    3
+  ],
+  "registration_status": "confirmed",
+  "camera_crosscheck_verified": true,
+  "workflow": {
+    "speed_scale": 1.0,
+    "scene_match_xy_mm": 4.0,
+    "scene_match_yaw_deg": 3.0
+  },
+  "splitter_optical_xy_mm": [
+    346.0,
+    0.0
+  ],
+  "layout_yaw_in_base_deg": 0.0,
+  "overhead": {
+    "camera_index": 0,
+    "exposures_us": [
+      50000,
+      70000,
+      30000
+    ],
+    "base_mounting_height_mm": 8.0
+  },
+  "markers": {
+    "3": {
+      "role": "splitter",
+      "simulation_body": "pinhole",
+      "marker_size_mm": null,
+      "initial_pose": {
+        "xy_mm": [
+          132.77783,
+          293.11539
+        ],
+        "yaw_deg": 92.26698
+      },
+      "target": {
+        "x_mm": 346.0,
+        "y_mm": 0.0,
+        "yaw_deg": 90.0
+      },
+      "splitter_plane_in_marker_deg": 45.0,
+      "height_above_table_mm": 207.0,
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -40
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "optical_center_in_marker_xy_mm": [
+        0.0,
+        0.0
+      ],
+      "preferred_marker_yaw_deg": 90.0,
+      "simulation_marker_yaw_in_body_deg": -90.0,
+      "simulation_marker_in_body_xy_mm": [
+        0.0,
+        0.0
+      ]
+    },
+    "21": {
+      "role": "reference_mirror",
+      "simulation_body": "lens_2",
+      "marker_size_mm": null,
+      "initial_pose": {
+        "xy_mm": [
+          375.52019,
+          263.41035
+        ],
+        "yaw_deg": 73.17249
+      },
+      "target": {
+        "x_mm": 346.0,
+        "y_mm": -204.0,
+        "yaw_deg": 90.0
+      },
+      "mirror_front_in_marker_deg": 0.0,
+      "height_above_table_mm": 207.0,
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -40
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "optical_center_in_marker_xy_mm": [
+        0.0,
+        0.0
+      ],
+      "notes": "Uses the ID 22 height/grasp and the same provisional zero horizontal offset.",
+      "simulation_marker_in_body_xy_mm": [
+        0.0,
+        0.0
+      ]
+    },
+    "22": {
+      "role": "adjustable_mirror",
+      "simulation_body": "mirror",
+      "marker_size_mm": null,
+      "initial_pose": {
+        "xy_mm": [
+          463.87905,
+          -227.30863
+        ],
+        "yaw_deg": 144.43821
+      },
+      "target": {
+        "x_mm": 550.0,
+        "y_mm": 0.0,
+        "yaw_deg": 180.0
+      },
+      "mirror_front_in_marker_deg": 0.0,
+      "height_above_table_mm": 207.0,
+      "optical_center_in_marker_xy_mm": [
+        0.0,
+        0.0
+      ],
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -40
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "notes": "First-trial optical offset assumption and ID 1 grasp strategy requested by operator.",
+      "simulation_marker_in_body_xy_mm": [
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "camera_crosscheck": {
+    "scope": "Hik coarse localization",
+    "marker_id": 22,
+    "record": "logs/20261209T170534401021Z-crosscheck/result.json",
+    "d435_minus_hik_xy_mm": [
+      0.7176555905971043,
+      -3.131297096886783
+    ],
+    "d435_minus_hik_yaw_deg": -0.18678965677764836
+  },
+  "marker_dictionary": "DICT_4X4_50",
+  "initial_pose_source": "Hikrobot 20261210T014848624486Z snapshot",
+  "simulation_tool": {
+    "calibration_id": "xarm-d435-xarm_20261203_141934_consistent25",
+    "tcp_offset_mm": 172.0,
+    "T_tcp_from_camera": [
+      [
+        0.0005773148684158347,
+        -0.9999994144887985,
+        0.0009152756977863705,
+        0.06587874778544159
+      ],
+      [
+        0.9999784624064623,
+        0.0005713184952502726,
+        -0.00653821981770005,
+        -0.02992864161214262
+      ],
+      [
+        0.0065376930755647105,
+        0.0009190305964641454,
+        0.9999782067385332,
+        -0.14827360082779656
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "observation_tcp_z_mm": 400,
+    "transfer_tcp_z_mm": 400,
+    "retreat_clearance_mm": 100
+  }
+}

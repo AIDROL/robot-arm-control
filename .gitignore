@@ -6,3 +6,6 @@ __pycache__/
 runs/
 assets/xarm7_menagerie/assets/*_tmp/
 MUJOCO_LOG.TXT
+
+.idea/
+.pytest_cache/

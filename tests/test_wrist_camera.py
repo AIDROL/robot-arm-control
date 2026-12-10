@@ -5,11 +5,11 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from simulation.global_camera import DICTIONARY
-from simulation.wrist_camera import refine, E_FROM_D
-from simulation.vision_pick_place import WristController
-from simulation.task_space_control import CartesianController, Phase
-from simulation.housing_profile import STL
+from simulation.mujoco.global_camera import DICTIONARY
+from simulation.mujoco.wrist_camera import refine, E_FROM_D
+from simulation.mujoco.vision_pick_place import WristController
+from simulation.mujoco.task_space_control import CartesianController, Phase
+from simulation.mujoco.housing_profile import STL
 
 
 class WristTests(unittest.TestCase):
@@ -70,7 +70,7 @@ class WristTests(unittest.TestCase):
 
     def test_fk_hand_eye_matches_render_camera_axes(self):
         import mujoco
-        from simulation import line_assembly as scene
+        from simulation.mujoco import line_assembly as scene
         model = scene.make_scene(seed=7, include_fat=True, vision=True)
         data = mujoco.MjData(model)
         mujoco.mj_resetDataKeyframe(model, data, model.key('home').id)

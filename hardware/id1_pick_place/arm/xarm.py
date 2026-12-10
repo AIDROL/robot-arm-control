@@ -187,8 +187,14 @@ class XArm:
         target = sdk_pose(pose)
         if not self.supervised and self._call("is_tcp_limit", target, is_radian=True) is not False:
             raise ArmError("TCP_LIMIT")
-        joints = np.asarray(self._call("get_inverse_kinematics", target, input_is_radian=True,
-                                       return_is_radian=True), dtype=float)
+        try:
+            solution = self._call("get_inverse_kinematics", target, input_is_radian=True,
+                                  return_is_radian=True)
+        except ArmError as error:
+            error.failed_pose_xyz_mm = np.round(target[:3], 3).tolist()
+            error.failed_pose_rpy_deg = np.round(np.rad2deg(target[3:]), 3).tolist()
+            raise
+        joints = np.asarray(solution, dtype=float)
         self._joint_limits(joints)
         if not self.supervised and self._call("is_joint_limit", joints.tolist(), is_radian=True) is not False:
             raise ArmError("JOINT_LIMIT")
@@ -232,6 +238,39 @@ class XArm:
         if (abs(setup["tool_load_kg"] - mass) > .01
                 or not np.allclose(setup["tool_center_of_gravity_mm"], center, atol=1., rtol=0)):
             raise ArmError("TOOL_LOAD_MISMATCH")
+
+    def preview_cartesian_chain(self, steps):
+        """Ask firmware to check successive poses from its virtual intermediate state."""
+        if tuple(self.sdk.version_number) < (1, 11, 100):
+            raise ArmError('CONTROLLER_PREVIEW_UNSUPPORTED')
+        self._idle(ready=True)
+        self._check_configured_setup()
+        before, _ = self.read_settled_pose()
+        joints = self.read_joint_angles()
+        for index, (label, pose, speed, acceleration) in enumerate(steps):
+            # 1 starts from measured joints, 3 carries the virtual state forward,
+            # 2 checks the final leg and restores the virtual state to measured.
+            mode = 1 if index == 0 else (2 if index == len(steps) - 1 else 3)
+            try:
+                self._call('set_position', *sdk_pose(pose), speed=1000. * speed,
+                           mvacc=1000. * acceleration, radius=-1, wait=False,
+                           is_radian=True, only_check_type=mode)
+            except ArmError as error:
+                check_result = self.sdk.only_check_result
+                xyz = np.round(pose[:3, 3] * 1000., 2).tolist()
+                reason = {21: 'kinematic error', 24: 'speed exceeds limit'}.get(check_result)
+                detail = f'{label}, XYZ={xyz} mm, speed={speed * 1000.:g} mm/s: {error}, check_result={check_result}'
+                if reason:
+                    detail += f' ({reason})'
+                rejected = ArmError('CONTROLLER_PREVIEW_REJECTED', detail)
+                rejected.step_index = index
+                rejected.check_result = check_result
+                raise rejected from error
+        after, _ = self.read_settled_pose()
+        if (np.linalg.norm(after[:3, 3] - before[:3, 3]) > .0005
+                or rotation_error(before, after) > .005
+                or np.max(np.abs(self.read_joint_angles() - joints)) > .005):
+            raise ArmError('CONTROLLER_PREVIEW_POSITION_CHANGED')
 
     def set_load_state(self, carrying):
         """Switch only to a fully specified, reviewed payload while stationary."""

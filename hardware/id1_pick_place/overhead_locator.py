@@ -44,6 +44,14 @@ class OverheadCalibration:
             raise ValueError("海康观测射线未射向标签平面")
         return origin + rays * distances[:, None]
 
+    def project(self, points_mm):
+        camera_from_base = np.linalg.inv(self.base_from_camera_mm)
+        camera_points = np.asarray(points_mm) @ camera_from_base[:3, :3].T + camera_from_base[:3, 3]
+        if np.any(camera_points[:, 2] <= 0):
+            raise ValueError("布局点位于海康相机后方")
+        pixels, _ = cv2.projectPoints(camera_points, np.zeros(3), np.zeros(3), self.camera_k, self.distortion)
+        return pixels.reshape(-1, 2)
+
 
 class OverheadMarker:
     def __init__(self, calibration: OverheadCalibration, dictionary: str, marker_id: int, z_mm: float):
@@ -58,29 +66,10 @@ class OverheadMarker:
         self.detector = cv2.aruco.ArucoDetector(dictionary, settings)
         self.contrast = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
-    def _decode(self, gray):
-        for image in (gray, self.contrast.apply(gray)):
-            corners, ids, _ = self.detector.detectMarkers(image)
-            matches = np.flatnonzero(ids.ravel() == self.marker_id) if ids is not None else []
-            if len(matches) > 1:
-                raise ValueError(f"海康画面里检测到多个 ID {self.marker_id}")
-            if len(matches) == 1:
-                return corners[matches[0]].reshape(4, 2)
-        return None
-
     def measure(self, frame):
-        height, width = frame.shape[:2]
-        if (width, height) != self.calibration.image_size:
-            raise ValueError(f"海康实际图像尺寸 {width}×{height} 与标定尺寸不符")
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        preview = cv2.resize(gray, (1341, 1012), interpolation=cv2.INTER_AREA)
-        corners = self._decode(preview)
-        if corners is None:
-            corners = self._decode(gray)
-        else:
-            corners = (corners + .5) * np.array([width / preview.shape[1], height / preview.shape[0]]) - .5
-        if corners is None:
-            return None
+        return measure_markers((self,), frame).get(self.marker_id)
+
+    def measure_corners(self, gray, corners):
         corners = np.ascontiguousarray(corners.reshape(4, 1, 2), dtype=np.float32)
         criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, .005)
         corners = cv2.cornerSubPix(gray, corners, (7, 7), (-1, -1), criteria).reshape(4, 2)
@@ -89,6 +78,36 @@ class OverheadMarker:
         positive_x = (points[0] + points[1]) / 2 - center
         yaw = np.degrees(np.arctan2(positive_x[1], positive_x[0]))
         return {"xy_mm": center[:2].tolist(), "yaw_deg": float(yaw), "corners_px": corners.tolist()}
+
+
+def measure_markers(locators, frame):
+    first = locators[0]
+    height, width = frame.shape[:2]
+    if (width, height) != first.calibration.image_size:
+        raise ValueError(f"海康实际图像尺寸 {width}×{height} 与标定尺寸不符")
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    preview = cv2.resize(gray, (1341, 1012), interpolation=cv2.INTER_AREA)
+    pending = {locator.marker_id: locator for locator in locators}
+    readings = {}
+    for resolution in (preview, gray):
+        if not pending:
+            break
+        scale = np.array([width / resolution.shape[1], height / resolution.shape[0]])
+        for enhanced in (False, True):
+            if not pending:
+                break
+            image = first.contrast.apply(resolution) if enhanced else resolution
+            corners, ids, _ = first.detector.detectMarkers(image)
+            if ids is None:
+                continue
+            for marker_id in tuple(pending):
+                matches = np.flatnonzero(ids.ravel() == marker_id)
+                if len(matches) > 1:
+                    raise ValueError(f"海康画面里检测到多个 ID {marker_id}")
+                if len(matches) == 1:
+                    pixels = (corners[matches[0]].reshape(4, 2) + .5) * scale - .5
+                    readings[marker_id] = pending.pop(marker_id).measure_corners(gray, pixels)
+    return readings
 
 
 @contextmanager
@@ -117,38 +136,57 @@ def hik_preview_source(camera_index, exposure_us):
         yield read
 
 
-def locate(locator, camera_index, exposures, out):
+def capture_overhead(camera_index, exposures):
     # Load the vendor SDK only for the commands that actually acquire a Hik image.
     from hik_capture import HikCapture, _call, params
 
-    readings = []
-    preview = None
     with HikCapture(camera_index) as camera, preserve_exposure(camera, _call, params):
         for exposure in exposures:
             camera.set_exposure_us(exposure)
             sleep(.35)
             _call(camera._cam.MV_CC_ClearImageBuffer)
             ok, frame, metadata = camera.read_with_info(timeout_ms=1800)
-            if not ok:
-                continue
-            reading = locator.measure(frame)
-            if reading is None:
-                continue
-            reading.update(exposure_us=exposure, frame_id=int(metadata.frame_id))
-            readings.append(reading)
-            if preview is None:
-                preview = cv2.resize(frame, (1341, 1012), interpolation=cv2.INTER_AREA)
-                scale = np.asarray(preview.shape[1::-1]) / np.asarray(frame.shape[1::-1])
-                polygon = (np.array(reading["corners_px"]) + .5) * scale - .5
+            if ok:
+                yield frame, exposure, int(metadata.frame_id)
+
+
+def locate_many(locators, camera_index, exposures, out):
+    readings = {locator.marker_id: [] for locator in locators}
+    preview, best_count = None, 0
+    for frame, exposure, frame_id in capture_overhead(camera_index, exposures):
+        measured = measure_markers(locators, frame)
+        for marker_id, reading in measured.items():
+            readings[marker_id].append(dict(reading, exposure_us=exposure, frame_id=frame_id))
+        if len(measured) > best_count:
+            best_count = len(measured)
+            preview = cv2.resize(frame, (1341, 1012), interpolation=cv2.INTER_AREA)
+            scale = np.asarray(preview.shape[1::-1]) / np.asarray(frame.shape[1::-1])
+            for reading in measured.values():
+                polygon = (np.asarray(reading["corners_px"]) + .5) * scale - .5
                 cv2.polylines(preview, [np.rint(polygon).astype(np.int32)], True, (0, 255, 0), 2)
-    if not readings:
-        raise ValueError(f"顶部海康未识别到 ID {locator.marker_id}，请检查画面、补光和遮挡")
+    results = {}
+    for locator in locators:
+        samples = readings[locator.marker_id]
+        if samples:
+            results[locator.marker_id] = summarize(locator, samples)
+    (out / "overhead.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    if preview is not None and not cv2.imwrite(str(out / "overhead.jpg"), preview):
+        raise OSError("无法保存海康采图记录")
+    return results
+
+
+def summarize(locator, readings):
     xy = np.median([sample["xy_mm"] for sample in readings], axis=0)
     yaws = np.unwrap(np.deg2rad([sample["yaw_deg"] for sample in readings]))
     yaw = (np.rad2deg(np.median(yaws)) + 180) % 360 - 180
-    result = {"marker_id": locator.marker_id, "xy_mm": xy.tolist(), "yaw_deg": float(yaw),
-              "base_z_mm": locator.z_mm, "frames": readings}
+    return {"marker_id": locator.marker_id, "xy_mm": xy.tolist(), "yaw_deg": float(yaw),
+            "base_z_mm": locator.z_mm, "frames": readings}
+
+
+def locate(locator, camera_index, exposures, out):
+    results = locate_many((locator,), camera_index, exposures, out)
+    if not results:
+        raise ValueError(f"顶部海康未识别到 ID {locator.marker_id}，请检查画面、补光和遮挡")
+    result = results[locator.marker_id]
     (out / "overhead.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    if not cv2.imwrite(str(out / "overhead.jpg"), preview):
-        raise OSError("无法保存海康采图记录")
     return result

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from simulation.isaac_michelson_audit import measure_scan
+from simulation.isaac.isaac_michelson_audit import measure_scan
 
 
 class DetectorAuditTests(unittest.TestCase):

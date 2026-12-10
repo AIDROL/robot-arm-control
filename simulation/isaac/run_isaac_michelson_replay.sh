@@ -7,6 +7,7 @@ if [[ ! -x "$isaac_python" ]]; then
   exit 1
 fi
 mkdir -p runs
+printf 'Starting Isaac Replay. Replay log: %s/runs/isaac-michelson-replay-current.log\n' "$PWD"
 exec >runs/isaac-michelson-replay-current.log 2>&1
 exec env -u PYTHONPATH -u ROS_DISTRO -u CONDA_PREFIX -u CONDA_DEFAULT_ENV \
   "$isaac_python" \

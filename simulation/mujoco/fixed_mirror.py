@@ -18,7 +18,7 @@ def joint_names():
     return tuple(f'{mirror}_fat_{axis}' for mirror in MIRRORS for axis in ('yaw', 'pitch'))
 
 
-def add_fixed_mirror(spec, body, name, alignment=None):
+def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGHT):
     """Replace the source housing visuals and extend its contact model to the CAD assembly."""
     import mujoco
     import numpy as np
@@ -26,15 +26,19 @@ def add_fixed_mirror(spec, body, name, alignment=None):
     spec.delete(spec.geom(f'{name}_visual'))
     spec.delete(spec.geom(f'{name}_support_post'))
     base = spec.geom(f'{name}_magnetic_base')
-    base.pos[2] = .006 - BODY_HEIGHT
-    spec.site(f'{name}_support_bottom').pos[2] = -BODY_HEIGHT
+    base.pos[2] = .006 - body_height
+    spec.site(f'{name}_support_bottom').pos[2] = -body_height
+    rod_top, rod_bottom = -.054, .012 - body_height
+    rod_length = rod_top - rod_bottom
+    if rod_length <= 0.:
+        raise ValueError(f'Support rod has no length for {name}')
 
     # The CAD outer housing has the same 72 x 64 mm planform and recessed
     # grip as the selected STL. Retain its decomposed wall and grip contacts.
     # Give the CAD support rod its own cylindrical collider.
     body.add_geom(name=f'{name}_cad_rod_contact', type=mujoco.mjtGeom.mjGEOM_CYLINDER,
-                  pos=[0., 0., -.104], size=[.0063373, .05], group=3,
-                  mass=.098, friction=[1.5, .01, .0001], rgba=[0., 0., 0., 0.])
+                  pos=[0., 0., (rod_top + rod_bottom) / 2.], size=[.0063373, rod_length / 2.], group=3,
+                  mass=.098 * rod_length / .100, friction=[1.5, .01, .0001], rgba=[0., 0., 0., 0.])
     optic = body
     optic_center = OPTICAL_CENTER
     if alignment is not None:
@@ -60,6 +64,9 @@ def add_fixed_mirror(spec, body, name, alignment=None):
         for index, part in enumerate(profile['parts']):
             label = f'{name}_cad_{index:02d}'
             vertices = meshes[f'points_{index}']
+            if part['name'] == 'v4rod' and body_height != BODY_HEIGHT:
+                vertices = vertices.copy()
+                vertices[:, 2] = rod_top + (vertices[:, 2] - rod_top) * rod_length / .100
             # The front AMM plate follows the optic. The motors and rear
             # housing remain part of the rigid carrier assembly.
             moving_plate = alignment is not None and part['name'] == 'v4AMM-1B-4'

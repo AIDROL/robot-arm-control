@@ -20,23 +20,29 @@ from .scene_recording import StateRecorder
 from .timing import positive_speed
 
 CONFIG=Path(__file__).resolve().parents[2]/'configs/optical_setups/michelson_full.json'
+BASE_ATTRACTION_FORCE_N = 11.0
 
 
 def load_layout(path=CONFIG):
     config=json.loads(Path(path).read_text())
     if config['schema_version']!='michelson-full-assembly-v1':raise ValueError('Unknown Michelson assembly schema')
     if tuple(c['id'] for c in config['components'])!=tuple(n for n,_ in scene.COMPONENTS):raise ValueError('Inventory order mismatch')
+    bench_geometry = config.get('bench_capture', {}).get('part_geometry', {})
     targets={}
     for item in config['components']:
         R=Rotation.from_euler('z',item['yaw_rad']).as_matrix()
         is_fixed_mirror = uses_fixed_fat(config) and item['id'] in MIRRORS
         offset = OPTICAL_CENTER if is_fixed_mirror else (0., .004, -.014)
         if config.get('standard_optics_hardware') and item['role'] == 'splitter':
-            from .standard_optics import SPLITTER_OFFSET
-            offset = SPLITTER_OFFSET
+            from .standard_optics import splitter_geometry
+            _, offset = splitter_geometry(item.get('splitter_optics_yaw_deg', 0.))
         T=np.eye(4);T[:3,:3]=R;T[:3,3]=np.array(item['optical_center_world_m'])-R@np.array(offset)
         height = T[2,3]-scene.TABLE_Z
-        if is_fixed_mirror and not np.isclose(height, BODY_HEIGHT, atol=1e-6):
+        if item['id'] in bench_geometry:
+            marker = bench_geometry[item['id']]
+            if not np.isclose(height + marker['marker_in_body_m'][2], marker['height_above_table_m'], atol=1e-6):
+                raise ValueError('Bench label height and model support height must agree')
+        elif is_fixed_mirror and not np.isclose(height, BODY_HEIGHT, atol=1e-6):
             raise ValueError('Fixed FAT optical height must match its CAD support rod')
         if not uses_fixed_fat(config) and abs(height-STL.body_height)>1e-6:
             raise ValueError('Post height mismatch')
@@ -47,8 +53,28 @@ def load_layout(path=CONFIG):
 
 def make_scene(config,targets):
     fixed = uses_fixed_fat(config)
+    capture = config.get('bench_capture')
+    marker_ids = None if capture is None else capture['marker_ids']
+    bench_geometry = (capture or {}).get('part_geometry', {})
+    components = tuple(item['id'] for item in config['components']
+                       if marker_ids is None or item['id'] in marker_ids)
 
     def configure(spec):
+        if capture is not None and 'base_mounting_height_m' in capture:
+            spec.body('link_base').pos[2] = scene.TABLE_Z + capture['base_mounting_height_m']
+            tool = capture.get('simulation_tool')
+            if tool is not None:
+                from .g2_gripper import configure_g2
+                configure_g2(spec)
+                tcp_z = float(tool['tcp_offset_mm']) / 1000.
+                pinch = np.array([0., 0., tcp_z])
+                spec.site('pinch_center').pos = pinch
+                hand_eye = np.asarray(tool['T_tcp_from_camera'], dtype=float)
+                camera = spec.camera('wrist_rgbd')
+                camera.pos = pinch + hand_eye[:3, 3]
+                camera.alt.type = mujoco.mjtOrientation.mjORIENTATION_QUAT
+                usd_axes = hand_eye[:3, :3] @ np.diag([1., -1., -1.])
+                camera.quat = Rotation.from_matrix(usd_axes).as_quat()[[3, 0, 1, 2]]
         if not fixed:
             mechanics.modify(spec)
             for label in ('lower','upper'):
@@ -62,17 +88,39 @@ def make_scene(config,targets):
                 configure(spec)
             spec.body('fat').pos=[*config['fat_staging_xy_m'],.805]
         for index,item in enumerate(config['components']):
-            name=item['id'];body=spec.body(name)
+            name=item['id']
+            if name not in components:
+                continue
+            body=spec.body(name)
             staging = config.get('staging_poses', {}).get(name)
             staging_z = targets[name][2,3] if fixed else .874
             body.pos=[(-.3+.15*index),.50,staging_z] if staging is None else staging['position_m']
             body.quat=[1,0,0,0] if staging is None else staging['quaternion_wxyz']
+            marker = bench_geometry.get(name)
+            if marker is not None:
+                from .global_camera import TOP_EDGE
+                top = spec.site(f'{name}_top_marker')
+                old_origin = np.asarray(top.pos).copy()
+                origin = np.asarray(marker['marker_in_body_m'])
+                yaw = marker['marker_yaw_in_body_deg']
+                graphic = Rotation.from_euler('z', yaw - 90., degrees=True)
+                scale = (marker['marker_size_mm'] / 1000. / TOP_EDGE if marker.get('marker_size_mm') else 1.)
+                for tile in body.geoms:
+                    if tile.name.startswith(f'{name}_top_aruco_'):
+                        delta = (np.asarray(tile.pos) - old_origin) * [scale, scale, 1.]
+                        tile.pos = origin + graphic.apply(delta)
+                        tile.quat = graphic.as_quat()[[3,0,1,2]]
+                        tile.size[:2] *= scale
+                top.pos = origin
+                top.quat = Rotation.from_euler('z', yaw, degrees=True).as_quat()[[3,0,1,2]]
             standard = fixed and config.get('standard_optics_hardware') and name not in MIRRORS
             if fixed and name in MIRRORS:
-                add_fixed_mirror(spec, body, name, config.get("fixed_fat_alignment"))
+                support_height = staging_z - scene.TABLE_Z if marker is not None else BODY_HEIGHT
+                add_fixed_mirror(spec, body, name, config.get('fixed_fat_alignment'), body_height=support_height)
             elif standard:
                 from .standard_optics import add_standard_module
-                add_standard_module(spec, body, name, item['role'], staging_z-scene.TABLE_Z)
+                add_standard_module(spec, body, name, item['role'], staging_z-scene.TABLE_Z,
+                                    splitter_optics_yaw_deg=item.get('splitter_optics_yaw_deg', 0.))
             elif name != 'mirror':
                 add_mount_targets(spec,body,name)
             if fixed and name not in MIRRORS and not standard:
@@ -111,7 +159,8 @@ def make_scene(config,targets):
             spec.site('mirror_optical_axis').quat=(bias*Rotation.from_euler('x',-np.pi/2)).as_quat()[[3,0,1,2]]
             spec.geom('mirror_disc').quat=(bias*Rotation.from_euler('x',np.pi/2)).as_quat()[[3,0,1,2]]
     return scene.make_scene(randomize=False,include_fat=not fixed,vision=True,mount_proxies=False,fat_key_proxies=False,
-                            target_xs=tuple(targets[n][0,3] for n,_ in scene.COMPONENTS),spec_modifier=configure)
+                            target_xs=tuple(targets[name][0,3] for name in components),spec_modifier=configure,
+                            component_names=components,component_marker_ids=marker_ids)
 
 
 def latch_base(model,data,name):
@@ -143,19 +192,19 @@ def run(output,view=False,assembly_only=False,resume=None,speed=1.):
     result={'success':False,'scope':'one persistent dynamic scene, empty experiment area with staged modules','placements':[],
             'started_from_empty_area':resume is None,
             'requested_view_speed':speed,
-            'base_holding':'30 N contact-enabled attraction proxy during release, then ideal rigid latch at achieved pose; no magnetic field simulation',
+            'base_holding':f'{BASE_ATTRACTION_FORCE_N:g} N contact-enabled attraction proxy during release, then ideal rigid latch at achieved pose; no magnetic field simulation',
             'config':config,'events':[]};viewer=None;monitor=None
     recorder=StateRecorder()
     magnetic=set()
     def enable_magnet(model,data,name):
         magnetic.add(name)
-        event('MAGNET_FORCE_ENABLED',component=name,downward_force_N=30.)
+        event('MAGNET_FORCE_ENABLED',component=name,downward_force_N=BASE_ATTRACTION_FORCE_N)
     def fix_base(model,data,name):
         latch_base(model,data,name)
         magnetic.discard(name);data.xfrc_applied[model.body(name).id]=0
     def observe_step(model,data,phase):
         for name in magnetic:
-            body=model.body(name).id;force=np.array([0.,0.,-30.])
+            body=model.body(name).id;force=np.array([0.,0.,-BASE_ATTRACTION_FORCE_N])
             point=data.geom(name+'_magnetic_base').xpos
             data.xfrc_applied[body,:3]=force
             data.xfrc_applied[body,3:]=np.cross(point-data.xipos[body],force)

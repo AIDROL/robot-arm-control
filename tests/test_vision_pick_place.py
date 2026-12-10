@@ -4,11 +4,11 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from simulation import line_assembly as scene
-from simulation.global_camera import select_objects
-from simulation.task_space_control import phases_for_scene
-from simulation.vision_pick_place import require_pose
-from simulation.housing_profile import PROXY, STL
+from simulation.mujoco import line_assembly as scene
+from simulation.mujoco.global_camera import select_objects
+from simulation.mujoco.task_space_control import phases_for_scene
+from simulation.mujoco.vision_pick_place import require_pose
+from simulation.mujoco.housing_profile import PROXY, STL
 
 
 class VisualPlanningTests(unittest.TestCase):
