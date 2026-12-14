@@ -78,12 +78,22 @@ def check_scene(problem, initial, current):
     if not all(math.isfinite(limit) and limit > 0 for limit in (xy_limit, yaw_limit)):
         raise ValueError("场景复拍阈值必须是正数")
     differences = {}
-    for marker_id in assembly_order(problem):
+    mismatches = []
+    checked = list(assembly_order(problem))
+    for key in ("fixed_screen", "spare_marker"):
+        if key in problem and problem[key]["marker_id"] not in checked:
+            checked.append(problem[key]["marker_id"])
+    for marker_id in checked:
         x, y, z, yaw = pose_values(initial[str(marker_id)], marker_id)
         new_x, new_y, new_z, new_yaw = pose_values(current[marker_id], marker_id)
         delta_xy = math.hypot(new_x - x, new_y - y)
-        delta_yaw = abs((new_yaw - yaw + 180.) % 360. - 180.)
+        yaw_correction = (yaw - new_yaw + 180.) % 360. - 180.
+        delta_yaw = abs(yaw_correction)
         if delta_xy > xy_limit or delta_yaw > yaw_limit or not math.isclose(new_z, z, abs_tol=1e-6):
-            raise ValueError(f"ID {marker_id:02d} 场景与仿真不一致，XY 差 {delta_xy:.2f} mm，朝向差 {delta_yaw:.2f}°")
+            mismatches.append(f"ID {marker_id:02d} XY 差 {delta_xy:.2f} mm，"
+                              f"回到基准所需 ΔX {x-new_x:+.2f} mm，ΔY {y-new_y:+.2f} mm，"
+                              f"Δyaw {yaw_correction:+.2f}°，ΔZ {z-new_z:+.2f} mm")
         differences[marker_id] = {"xy_mm": delta_xy, "yaw_deg": delta_yaw}
+    if mismatches:
+        raise ValueError("场景与基准不一致（机械臂基座坐标系）\n" + "\n".join(mismatches))
     return differences

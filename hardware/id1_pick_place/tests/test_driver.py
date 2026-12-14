@@ -327,6 +327,7 @@ def test_settling_logs_controller_speed_feedback_for_commanded_motion():
     assert feedback["samples"] == 1
     assert feedback["peak_tcp_mm_s"] == 72.
     assert feedback["peak_j7_deg_s"] == pytest.approx(np.rad2deg(.3))
+    assert feedback["peak_joint_deg_s"] == pytest.approx([0.] * 6 + [np.rad2deg(.3)])
 
 
 def test_monitor_samples_and_propagates_telemetry_write_failure():

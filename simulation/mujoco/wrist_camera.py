@@ -32,7 +32,7 @@ def add_camera(spec):
 
 
 def refine(rgb, depth, K, world_from_camera, coarse, marker_id, timestamp, geometry=profiles.PROXY,
-           *, marker_in_body=None):
+           *, marker_in_body=None, marker_relief_m=0.):
     from .global_camera import DICTIONARY, TOP_Z
     failure = {"valid": False, "frame_id": "world", "timestamp": timestamp,
                "source_camera": "wrist_rgbd"}
@@ -51,6 +51,13 @@ def refine(rgb, depth, K, world_from_camera, coarse, marker_id, timestamp, geome
         cv2.getPerspectiveTransform(np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32), quad))[0, 0]
     mask = np.zeros(depth.shape, np.uint8)
     cv2.fillConvexPoly(mask, np.rint(quad.mean(axis=0) + .6 * (quad - quad.mean(axis=0))).astype(np.int32), 1)
+    if marker_relief_m:
+        # Fit the recessed black backing. Raised white cells are a second
+        # physical depth plane and should not enter the backing-plane fit.
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        samples = gray[mask != 0]
+        threshold, _ = cv2.threshold(samples, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        mask[gray > threshold] = 0
     yy, xx = np.nonzero(mask)
     z = depth[yy, xx]
     valid = np.isfinite(z) & (z >= MIN_DEPTH_M) & (z < MAX_DEPTH_M)
@@ -80,7 +87,7 @@ def refine(rgb, depth, K, world_from_camera, coarse, marker_id, timestamp, geome
     marker_world = world_from_camera[:3, :3] @ (ray * zcentre) + world_from_camera[:3, 3]
     T = np.array(coarse, copy=True)
     offset = np.array([0., 0., geometry.top_z]) if marker_in_body is None else np.asarray(marker_in_body)
-    T[:3, 3] = marker_world - T[:3, :3] @ offset
+    T[:3, 3] = marker_world - T[:3, :3] @ (offset - [0., 0., marker_relief_m])
     delta = float(np.linalg.norm(T[:3, 3] - coarse[:3, 3]))
     cv2.circle(overlay, tuple(np.rint(centre).astype(int)), 5, (0, 0, 255), 2)
     return {**failure, 'valid': delta <= .020,

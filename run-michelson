@@ -68,8 +68,13 @@ def run(args):
                    "--snapshot", str(snapshot), "--output", str(simulation))
         except subprocess.CalledProcessError as error:
             result = simulation / "result.json"
+            log = out / "isaac.log"
             reason = read_json(result).get("failure") if result.is_file() else None
-            raise ValueError(f"Isaac 摆放中止，{reason or '详见 ' + str(out / 'isaac.log')}") from error
+            if reason is None and log.is_file():
+                for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("isaac_michelson.py: error: "):
+                        reason = line.removeprefix("isaac_michelson.py: error: ")
+            raise ValueError(f"Isaac 摆放中止，{reason or '详见 ' + str(log)}") from error
         stage("验收仿真和导出路点")
         _, routes = verified_routes(simulation, frozen_problem, snapshot)
         write_json(out / "handoff.json", {"frame": "xarm_base", "routes": routes})

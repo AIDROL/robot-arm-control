@@ -329,9 +329,9 @@ class Experiment:
         coarse = observed[marker].copy()
         pickup_rotation = DOWN
         bench = self.sim.config.get('bench_capture')
-        measured_staging = bench is not None
-        geometry = (bench or {}).get('part_geometry', {}).get(name)
-        tool = (bench or {}).get('simulation_tool')
+        geometry = (bench or self.sim.config).get('part_geometry', {}).get(name)
+        measured_staging = bench is not None or geometry is not None
+        tool = (bench or self.sim.config).get('simulation_tool')
         open_grip, closed_grip = 0., 120.
         marker_world = pickup + [0., 0., STL.top_z]
         place_grasp = target[:3, 3] + [0., 0., .0381]
@@ -386,7 +386,8 @@ class Experiment:
                   position_tolerance=.003 if tool is not None else .0005)
         rgb, depth, K, W_C = self.sim.capture_sensor("wrist_rgbd", name + "-wrist", depth=True)
         fine, overlay = wrist_camera.refine(rgb, depth, K, W_C, coarse, marker, self.sim.time, STL,
-                                            marker_in_body=geometry['marker_in_body_m'] if geometry else None)
+                                            marker_in_body=geometry['marker_in_body_m'] if geometry else None,
+                                            marker_relief_m=geometry.get('marker_relief_m', 0.) if geometry else 0.)
         import cv2
         cv2.imwrite(str(self.sim.output / (name + "-wrist-detection.png")), overlay)
         (self.sim.output / (name + "-wrist.json")).write_text(json.dumps(fine, indent=2))

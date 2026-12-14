@@ -18,7 +18,7 @@ def joint_names():
     return tuple(f'{mirror}_fat_{axis}' for mirror in MIRRORS for axis in ('yaw', 'pitch'))
 
 
-def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGHT):
+def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGHT, replace_carrier=False):
     """Replace the source housing visuals and extend its contact model to the CAD assembly."""
     import mujoco
     import numpy as np
@@ -62,6 +62,8 @@ def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGH
     profile = json.loads((ASSETS / 'v4.json').read_text())
     with np.load(ASSETS / 'v4_meshes.npz', allow_pickle=False) as meshes:
         for index, part in enumerate(profile['parts']):
+            if replace_carrier and part['name'] == 'v4镜架model':
+                continue
             label = f'{name}_cad_{index:02d}'
             vertices = meshes[f'points_{index}']
             if part['name'] == 'v4rod' and body_height != BODY_HEIGHT:

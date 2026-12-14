@@ -36,7 +36,7 @@ Probe 文件位于 `configs/probe/`，每件器件的状态和设置保存在同
 
 | [michelson.json](../configs/probe/michelson.json) 字段 | 修改内容 |
 | --- | --- |
-| `assembly_order` | 依次摆放的 ID，目前为 22、21、03 |
+| `assembly_order` | 依次摆放的 ID，目前为 22、21、04 |
 | `markers.<ID>.target` | 标签最终的基座 XY，单位 mm，偏航角单位 ° |
 | `height_above_table_mm`、`overhead.base_mounting_height_mm` | 标签印刷面、机械臂基座安装面分别距桌面的高度。目前约 207 mm 和 8 mm |
 | `grasp.marker_to_pinch_mm`、`grasp_yaw_adjustment_deg` | 顶标到夹持中心的偏移、夹爪闭合轴相对标签侧向的调整。当前夹持点在标签下约 40 mm |
@@ -58,7 +58,7 @@ bash simulation/isaac/run_isaac_michelson_replay.sh --folder "$RUN_DIR/isaac"
 env -u PYTHONPATH .venv/bin/python -m unittest discover -s tests
 ```
 
-控制器不是 Ready 时先用 `hardware/id1_pick_place/run-id1 status` 复核。查看 `isaac.log` 可区分显存不足、抓取失败和落台支撑不稳定。仿真使用 11 N 的磁吸力代理，并在稳定落台后把底座固定在实测达到的仿真位姿。实机工作空间和摆位泛化需要现场验证。
+控制器不是 Ready 时先用 `hardware/id1_pick_place/run-id1 status` 复核。`PICKUP_OUTSIDE_VERTICAL_REACH` 表示海康初扫的取料点超出了当前净空高度下竖直夹爪的模型可达上界。把报出的器件向基座移近，再启动新一轮初扫和仿真。查看 `isaac.log` 可区分显存不足、抓取失败和落台支撑不稳定。仿真使用 11 N 的磁吸力代理，并在稳定落台后把底座固定在实测达到的仿真位姿。实机工作空间和摆位泛化需要现场验证。
 
 样例初扫的撤离提速验证中，三件均摆放成功、无意外接触，三次空爪撤离合计由 8.41 秒变为 6.95 秒，最大 XY 误差 2.60 mm。实机默认倍率为 1。带载段的联合提速试验曾未通过放爪前的稳定支撑条件。
 

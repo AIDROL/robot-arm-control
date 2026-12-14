@@ -21,6 +21,7 @@ from isaacsim.sensors.camera import Camera
 from pxr import Gf, PhysxSchema, PhysicsSchemaTools, Sdf, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
 from simulation.mujoco.fixed_mirror import uses_fixed_fat
+from simulation.mujoco import lab_workbench
 from simulation.mujoco.michelson_experiment import BASE_ATTRACTION_FORCE_N, load_layout, make_scene
 
 
@@ -50,9 +51,10 @@ class IsaacMechanics:
             raise ValueError("config and targets must be supplied together")
         self.config, self.targets = load_layout() if config is None else (config, targets)
         self.fixed_fat = uses_fixed_fat(self.config)
-        capture = self.config.get('bench_capture')
-        self.component_markers = ({item['id']: index for index, item in enumerate(self.config['components'])}
-                                  if capture is None else capture['marker_ids'])
+        capture = self.config.get('bench_capture', self.config)
+        self.component_markers = capture.get('marker_ids')
+        if self.component_markers is None:
+            self.component_markers = {item['id']: index for index, item in enumerate(self.config['components'])}
         self.articulation_names = ("link_base",) if self.fixed_fat else ("link_base", "mirror", "fat")
         if self.fixed_fat and self.config.get('fixed_fat_alignment') is not None:
             from simulation.mujoco.fixed_mirror import MIRRORS
@@ -122,7 +124,7 @@ class IsaacMechanics:
         for name, (articulation, index) in self.joint_handles.items():
             joint = self.model.joint(name).id
             value = float(home[self.model.jnt_qposadr[joint]])
-            if (self.config.get('bench_capture', {}).get('simulation_tool') is not None
+            if (self.config.get('bench_capture', self.config).get('simulation_tool') is not None
                     and name.startswith(('left_', 'right_'))):
                 value = float(np.clip(value, *self.model.jnt_range[joint]))
             articulation.set_joint_positions(np.array([[value]]), joint_indices=np.array([index]))
@@ -133,10 +135,13 @@ class IsaacMechanics:
         self.camera = Camera("/World/GlobalCamera", resolution=(width, height))
         self.camera.initialize()
         self.camera.set_clipping_range(.01, 10.)
-        # A calibrated overhead image covers the staging slots and experiment area.
-        self.camera.set_world_pose(position=np.array([0., .33, 1.9]),
-                                   orientation=np.array([1., 0., 0., 0.]), camera_axes="usd")
-        self.camera.set_focal_length(2.0)
+        position, orientation, self.global_focal_length = np.array([0., .33, 1.9]), np.array([1., 0., 0., 0.]), 2.
+        if self.config.get("workbench_profile") == lab_workbench.PROFILE:
+            mount = self.model.camera("global_a")
+            position, orientation = mount.pos, mount.quat
+            self.global_focal_length = float(2.0955 * height / width / (2 * np.tan(np.deg2rad(mount.fovy[0]) / 2)))
+        self.camera.set_world_pose(position=position, orientation=orientation, camera_axes="usd")
+        self.camera.set_focal_length(self.global_focal_length)
         self.camera.set_horizontal_aperture(2.0955)
         self.camera.set_vertical_aperture(2.0955 * height / width)
         self.K = np.asarray(self.camera.get_intrinsics_matrix())
@@ -154,7 +159,7 @@ class IsaacMechanics:
         self.live_folder.mkdir()
         self.live_phase = "initial native state"
         self._last_live_publish = 0.
-        cameras = {"global": {"prim_path": "/World/GlobalCamera", "focal_length": 2.,
+        cameras = {"global": {"prim_path": "/World/GlobalCamera", "focal_length": self.global_focal_length,
                               "horizontal_aperture": 2.0955}}
         sensors = [("wrist", "wrist_rgbd")]
         if not self.fixed_fat:
@@ -716,7 +721,7 @@ class IsaacMechanics:
                     marker_geometry = None
                 else:
                     component = components[marker]
-                    marker_geometry = self.config.get('bench_capture', {}).get('part_geometry', {}).get(component)
+                    marker_geometry = self.config.get('bench_capture', self.config).get('part_geometry', {}).get(component)
                     marker_z = marker_geometry['marker_in_body_m'][2] if marker_geometry else .05235
                     plane_z = self.targets[component][2, 3] + marker_z
                 world_corners = []

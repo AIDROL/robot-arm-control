@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset PYTHONPATH
+export PYTHONDONTWRITEBYTECODE=1
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+site="$here/config/site/profiles/C02"
+job="$site/problem.json"
+reference="$site/reference.json"
+tool="$here/run-id1"
+[[ $# == 1 ]] || { echo 'Usage: run-c02 {check|locate|plan|auto|auto-preview|resume-plan|resume-preview}' >&2; exit 2; }
+case "$1" in
+  check|locate|plan) action=("$1") ;;
+  resume-plan) action=(plan --resume-after 21) ;;
+  auto|auto-preview|resume-preview)
+    [[ -t 0 ]] || { echo '请在现场交互终端启动。' >&2; exit 2; }
+    action=(run --batch-auto)
+    if [[ $1 == resume-preview ]]; then action+=(--resume-after 21); fi
+    if [[ $1 != auto ]]; then action+=(--preview); fi ;;
+  *) echo '请选择 check、locate、plan、auto、auto-preview、resume-plan 或 resume-preview' >&2; exit 2 ;;
+esac
+if [[ $1 == locate ]]; then exec "$tool" locate --problem "$job"; fi
+if [[ $1 != check ]]; then
+  echo '本轮六标重新定位。保持激光关闭，核对三件线缆、夹爪与镜架全程净空。光路验收前需落实光束终止装置。'
+  action+=(--measured-pickups --scene-reference "$reference" --adaptive-m02)
+  "$tool" status
+fi
+exec "$tool" "${action[@]}" --smooth --speed-scale 2 --transit-only --problem "$job"

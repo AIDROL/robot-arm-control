@@ -9,3 +9,6 @@ MUJOCO_LOG.TXT
 
 .idea/
 .pytest_cache/
+
+# Private bench deployment contains local calibration and hardware settings.
+/dist/

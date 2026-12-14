@@ -77,12 +77,14 @@ def test_prepare_enforces_task_speed_ceiling(tmp_path, ceiling, transfer_speed, 
     assert cfg.motion.pregrasp_profiles.conservative.transfer_mm_s == transfer_speed
 
 
-@pytest.mark.parametrize("state, ready, step_by_step, preview, planned_pickup", [
-    (5, False, False, True, None), (2, True, False, False, None), (2, True, True, False, None),
-    (2, True, False, True, (0., False, 2. / 3.)),
+@pytest.mark.parametrize("state, ready, step_by_step, preview, planned_pickup, auto", [
+    (5, False, False, True, None, False), (2, True, False, False, None, False), (2, True, True, False, None, False),
+    (2, True, False, True, (0., False, 2. / 3.), False),
+    (2, True, False, False, (0., False, 2. / 3.), True),
+    (4, False, False, False, (0., False, 2. / 3.), True),
 ])
 def test_run_checks_settled_controller_before_localization(
-    monkeypatch, tmp_path, state, ready, step_by_step, preview, planned_pickup
+    monkeypatch, tmp_path, state, ready, step_by_step, preview, planned_pickup, auto
 ):
     job = Path(id1_task.__file__).resolve().parent / "task-id1.yaml"
     clock = OfflineClock()
@@ -110,17 +112,19 @@ def test_run_checks_settled_controller_before_localization(
         args.append("--preview")
     monkeypatch.setattr(sys, "argv", args)
 
-    assert id1_task.main(planned_pickup=planned_pickup) == (0 if ready else 1)
+    assert id1_task.main(planned_pickup=planned_pickup, batch_auto_once=auto,
+                         initial_observation=camera.return_value if auto else None) == (0 if ready else 1)
     report = json.loads(next(tmp_path.glob("logs/*/controller_status.json")).read_text())
     assert report["state"] == state
     assert report["ready"] is ready
-    assert camera.called is ready
+    assert camera.called is (ready and not auto)
     assert engine.called is ready
     assert hik_source.called is (ready and preview)
     assert publisher.called is (ready and preview)
     assert not sdk.commands
     if ready:
-        assert ("--confirm-grasp-only" in engine.call_args.args[0]) == (not step_by_step)
+        assert ("--confirm-grasp-only" in engine.call_args.args[0]) == (not step_by_step and not auto)
+        assert ("--auto-once" in engine.call_args.args[0]) == auto
         assert ("--preview-dir" in engine.call_args.args[0]) == preview
         if planned_pickup:
             run_dir = next(tmp_path.glob("logs/*-run"))
@@ -151,9 +155,9 @@ def test_view_command_uses_preview_without_connecting_devices(monkeypatch, tmp_p
 @pytest.mark.parametrize(
     ("parts", "continuous", "planner_ready", "failed_part", "checked", "ran"),
     [
-        (None, False, True, None, [22, 21, 3], [22, 21, 3]),
-        (None, True, True, None, [22, 21, 3], [22, 21, 3]),
-        (None, True, True, 21, [22, 21, 3], [22, 21]),
+        (None, False, True, None, [22, 21, 4], [22, 21, 4]),
+        (None, True, True, None, [22, 21, 4], [22, 21, 4]),
+        (None, True, True, 21, [22, 21, 4], [22, 21]),
         ([22], True, True, None, [22], [22]),
         ([22, 21], True, True, None, [22, 21], [22, 21]),
         ([22, 21], True, True, "missing", [22, 21], []),
@@ -557,3 +561,42 @@ def test_ready_command_does_not_write_when_already_ready(monkeypatch, tmp_path):
     assert id1_task.main() == 0
     assert not sdk.commands
     terminal_prompt.assert_not_called()
+
+
+def test_measured_batch_checks_first_leg_live_then_previews_cross_table(monkeypatch):
+    from arm.offline import replay
+    from arm.geometry import transform
+    from arm.xarm import sdk_pose
+    from scipy.spatial.transform import Rotation
+
+    base = offline_config()
+    profile = base.motion.pregrasp_profiles.conservative.model_copy(update={'split_long_moves': True})
+    cfg = base.model_copy(update={
+        'motion': base.motion.model_copy(update={
+            'adaptive_observation': True, 'combine_observation_motion': True,
+            'pregrasp_profile': 'conservative', 'pregrasp_profiles':
+                base.motion.pregrasp_profiles.model_copy(update={'conservative': profile})}),
+        'vision': base.vision.model_copy(update={'marker_selection': 'specified_id', 'marker_id': 4}),
+        'placement': base.placement.model_copy(update={'z_offset_mm': 0.}),
+    })
+    arm, _ = replay(cfg)
+    arm.supervised = True
+    arm.chain_canceled = lambda: False
+    arm.diagnose_remote_tcp = False
+    start = transform(Rotation.from_euler('xyz', [180., 0., -96.1], degrees=True).as_matrix(),
+                      [.295, -.467, .254])
+    arm.sdk.pose = sdk_pose(start)
+    obs = {4: {'xy_mm': [208.23, 314.07], 'base_z_mm': 199., 'yaw_deg': 67.77}}
+    preview = Mock(return_value=[])
+    monkeypatch.setattr(arm, 'preview_cartesian_chain', preview)
+    monkeypatch.setattr(arm.sdk, 'is_tcp_limit', lambda pose, **_: (0, bool(pose[1] > 0)))
+    report, _ = id1_task.check_batch_routes(arm, start, [cfg], obs, lambda: False)
+    assert report['parts'][0]['route_choice'] == 0
+    assert any(label == 'ID 04 observation' and pose[1, 3] > 0
+               for label, pose, *_ in preview.call_args.args[0])
+    preview.reset_mock()
+    monkeypatch.setattr(arm.sdk, 'is_tcp_limit', lambda pose, **_: (0, True))
+    with pytest.raises(id1_task.ArmError, match='BATCH_NO_VALID_ROUTE'):
+        id1_task.check_batch_routes(arm, start, [cfg], obs, lambda: False)
+    preview.assert_not_called()
+    assert not arm.sdk.commands

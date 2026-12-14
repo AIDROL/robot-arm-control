@@ -1,0 +1,227 @@
+{
+  "schema_version": "michelson-full-assembly-v1",
+  "description": "Aligned workbench with the ID01 laser proxy along world +Y and fixed ID02 screen facing world -Y. No routed detector leg is configured.",
+  "input_power_W": 0.001,
+  "wavelength_m": 6.328e-07,
+  "gaussian_waist_m": 0.002,
+  "detector_window_m": 0.02,
+  "detector_full_scale_W_m2": 5000.0,
+  "reference_phase_samples": 8,
+  "components": [
+    {
+      "id": "lens_1",
+      "role": "laser",
+      "optical_center_world_m": [
+        0.0,
+        0.096,
+        0.9018996
+      ],
+      "yaw_rad": 0.0
+    },
+    {
+      "id": "pinhole",
+      "role": "splitter",
+      "optical_center_world_m": [
+        0.0,
+        0.346,
+        0.8842
+      ],
+      "yaw_rad": 0.0,
+      "splitter_optics_yaw_deg": -45.0
+    },
+    {
+      "id": "lens_2",
+      "role": "reference_mirror",
+      "optical_center_world_m": [
+        0.0,
+        0.55,
+        0.8888996
+      ],
+      "yaw_rad": 3.141592653589793
+    },
+    {
+      "id": "beam_splitter",
+      "role": "detector",
+      "optical_center_world_m": [
+        -0.2218577,
+        0.3231319,
+        0.9018996
+      ],
+      "yaw_rad": 3.141592653589793
+    },
+    {
+      "id": "mirror",
+      "role": "adjustable_mirror",
+      "optical_center_world_m": [
+        -0.204,
+        0.346,
+        0.8888996
+      ],
+      "yaw_rad": 1.5707963267948966
+    }
+  ],
+  "mirror_mechanism": "fixed_fat_v4",
+  "standard_optics_hardware": true,
+  "beam_splitter_optics": {
+    "model": "ideal_thin_plane",
+    "part": "MBS1455-A",
+    "wavelength_range_nm": [
+      400,
+      700
+    ],
+    "reflectance": 0.5,
+    "transmittance": 0.5
+  },
+  "fixed_fat_alignment": {
+    "angle_limit_rad": 0.032,
+    "accept_visibility": 0.95
+  },
+  "workbench_profile": "lab_46x34",
+  "carrier_step_ids": {
+    "pinhole": 4,
+    "lens_2": 21,
+    "mirror": 22
+  },
+  "marker_ids": {
+    "lens_1": 1,
+    "pinhole": 4,
+    "lens_2": 21,
+    "mirror": 22,
+    "beam_splitter": 2
+  },
+  "part_geometry": {
+    "pinhole": {
+      "height_above_table_m": 0.207,
+      "marker_in_body_m": [
+        0,
+        0,
+        0.054
+      ],
+      "marker_size_mm": 60.0,
+      "marker_yaw_in_body_deg": 90.0,
+      "marker_to_pinch_m": [
+        0,
+        0,
+        -0.04
+      ],
+      "grasp_yaw_adjustment_deg": 0.0,
+      "open_mm": 75,
+      "close_mm": 50,
+      "marker_relief_m": 0.0015
+    },
+    "lens_2": {
+      "height_above_table_m": 0.207,
+      "marker_in_body_m": [
+        0,
+        0,
+        0.054
+      ],
+      "marker_size_mm": 60.0,
+      "marker_yaw_in_body_deg": 90.0,
+      "marker_to_pinch_m": [
+        0,
+        0,
+        -0.04
+      ],
+      "grasp_yaw_adjustment_deg": 0.0,
+      "open_mm": 75,
+      "close_mm": 50,
+      "marker_relief_m": 0.0015
+    },
+    "mirror": {
+      "height_above_table_m": 0.207,
+      "marker_in_body_m": [
+        0,
+        0,
+        0.054
+      ],
+      "marker_size_mm": 60.0,
+      "marker_yaw_in_body_deg": 90.0,
+      "marker_to_pinch_m": [
+        0,
+        0,
+        -0.04
+      ],
+      "grasp_yaw_adjustment_deg": 0.0,
+      "open_mm": 75,
+      "close_mm": 50,
+      "marker_relief_m": 0.0015
+    },
+    "lens_1": {
+      "height_above_table_m": 0.2098996,
+      "marker_in_body_m": [
+        0,
+        0,
+        0.054
+      ],
+      "marker_yaw_in_body_deg": 90.0,
+      "marker_to_pinch_m": [
+        0,
+        0,
+        -0.0159
+      ],
+      "grasp_yaw_adjustment_deg": 0.0,
+      "open_mm": 75,
+      "close_mm": 50,
+      "marker_size_mm": 60.0,
+      "marker_relief_m": 0.0015
+    },
+    "beam_splitter": {
+      "height_above_table_m": 0.2082496,
+      "marker_in_body_m": [
+        0,
+        0,
+        0.05235
+      ],
+      "marker_yaw_in_body_deg": 90.0,
+      "marker_to_pinch_m": [
+        0,
+        0,
+        -0.01425
+      ],
+      "grasp_yaw_adjustment_deg": 0.0,
+      "open_mm": 75,
+      "close_mm": 50
+    }
+  },
+  "simulation_tool": {
+    "calibration_id": "xarm-d435-xarm_20261203_141934_consistent25",
+    "tcp_offset_mm": 172.0,
+    "T_tcp_from_camera": [
+      [
+        0.0005773148684158347,
+        -0.9999994144887985,
+        0.0009152756977863705,
+        0.06587874778544159
+      ],
+      [
+        0.9999784624064623,
+        0.0005713184952502726,
+        -0.00653821981770005,
+        -0.02992864161214262
+      ],
+      [
+        0.0065376930755647105,
+        0.0009190305964641454,
+        0.9999782067385332,
+        -0.14827360082779656
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "observation_tcp_z_mm": 400,
+    "transfer_tcp_z_mm": 400,
+    "retreat_clearance_mm": 100
+  },
+  "carrier_proxy_ids": {
+    "lens_1": 1
+  },
+  "fixed_components": [
+    "beam_splitter"
+  ],
+  "fixed_screen_position_source": "Hik ID02 top-marker projection from layout-review.json; optical-centre offset and height are provisional"
+}

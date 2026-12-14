@@ -53,7 +53,9 @@ if args.problem is not None:
             command.extend(('--part', str(part)))
         compiled = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
         if compiled.returncode:
-            parser.error(compiled.stderr.strip())
+            errors = compiled.stderr.strip().splitlines()
+            parser.error(errors[-1].removeprefix('plan_michelson_hardware.py: error: ')
+                         if errors else 'Michelson scene compilation failed')
         configuration = generated.read_bytes()
 else:
     configuration = (args.config or ROOT / 'configs/optical_setups/michelson_full.json').read_bytes()
@@ -78,11 +80,13 @@ sources = (("isaac_michelson.py", "isaac"), ("isaac_michelson_backend.py", "isaa
            ("live_stream.py", "isaac"), ("isaac_michelson_live.py", "isaac"),
            ("display_rendering.py", "isaac"), ("optical_device_visuals.py", ""),
            ("fixed_mirror.py", "mujoco"))
+if requested_layout.get('workbench_profile') == 'lab_46x34':
+    sources += (('lab_workbench.py', 'mujoco'),)
 if fixed_alignment:
     sources += (("fixed_fat_feedback.py", "isaac"),)
 if standard_optics:
     sources += (("standard_optics.py", "mujoco"),)
-if bench_capture is not None and bench_capture.get('simulation_tool') is not None:
+if (bench_capture or requested_layout).get('simulation_tool') is not None:
     sources += (('g2_gripper.py', 'mujoco'),)
 (args.output / "source").mkdir()
 for name, backend in sources:
@@ -98,6 +102,15 @@ if standard_optics:
         data = (ROOT / 'assets/standard_optics' / name).read_bytes()
         (args.output / 'source' / name).write_bytes(data)
         standard_assets[name] = hashlib.sha256(data).hexdigest()
+carrier_assets = {}
+carrier_ids = {**requested_layout.get('carrier_step_ids', {}), **requested_layout.get('carrier_proxy_ids', {})}
+if carrier_ids:
+    carrier_folder = ROOT / 'assets/fixed_carriers'
+    parts = sorted(set(carrier_ids.values()))
+    for name in ('sources.json', *(f'ID{marker:02d}.npz' for marker in parts)):
+        data = (carrier_folder / name).read_bytes()
+        (args.output / 'source' / name).write_bytes(data)
+        carrier_assets[name] = hashlib.sha256(data).hexdigest()
 config_path = args.output / 'configuration.json'
 config_path.write_bytes(configuration)
 if args.problem is not None:
@@ -112,6 +125,7 @@ if args.problem is not None:
     "fat_asset_sha256": {name: hashlib.sha256((fat_assets / name).read_bytes()).hexdigest()
                          for name in asset_names},
     "standard_optics_asset_sha256": standard_assets,
+    "carrier_asset_sha256": carrier_assets,
     "configuration_sha256": hashlib.sha256(configuration).hexdigest(),
     "source_roles": "MuJoCo asset compiler / kinematics only; native PhysX dynamics, contacts, state and Isaac images",
     "mechanics": ("v4 fixed FAT CAD with four driven mirror axes" if fixed_alignment else
@@ -191,7 +205,7 @@ try:
         experiment.tick()
         contacts += len(mechanics.contacts)
     clear_rotation = DOWN
-    if bench_capture is not None and bench_capture.get('simulation_tool') is not None:
+    if (bench_capture or requested_layout).get('simulation_tool') is not None:
         from scipy.spatial.transform import Rotation
         current_R = Rotation.from_matrix(mechanics.site_pose('pinch_center')[:3, :3])
         clear_rotation = min((DOWN, Rotation.from_euler('z', np.pi) * DOWN),
@@ -242,6 +256,10 @@ try:
             assembly_order = [args.component]
         else:
             assembly_order = [item['id'] for item in inventory]
+        fixed_components = set(config.get('fixed_components', ()))
+        if args.stage in ('grip', 'pick') and fixed_components.intersection(assembly_order):
+            raise ValueError('The selected component is fixed in this layout')
+        assembly_order = [name for name in assembly_order if name not in fixed_components]
         for name in assembly_order:
             experiment.placement(name, mechanics.component_markers[name], grip_only=args.stage == 'grip',
                                  staged_observations=observed if bench_capture is not None else None)

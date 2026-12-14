@@ -109,11 +109,18 @@ def plan(layout=LAYOUT, site=None, *, swap_mirrors=False):
     marker_ids = dict(MARKER_IDS)
     if site is not None and site.get('schema_version') == 'michelson-problem-v1':
         marker_ids = {marker['role']: int(key) for key, marker in site['markers'].items()}
+        roles = set(MARKER_IDS)
+        if 'fixed_screen' in site:
+            roles.add('laser')
+        static_ids = [site[k]['marker_id'] for k in ('fixed_screen', 'spare_marker') if k in site]
+        ids = list(marker_ids.values()) + static_ids
         if (site.get('marker_dictionary') != 'DICT_4X4_50'
-                or len(marker_ids) != len(site['markers']) or set(marker_ids) != set(MARKER_IDS)
+                or any(type(i) is not int or not 0 <= i < 40 for i in static_ids)
+                or len(set(ids)) != len(ids)
+                or len(marker_ids) != len(site['markers']) or set(marker_ids) != roles
                 or sorted(site['assembly_order']) != sorted(marker_ids.values())
                 or any(str(value) not in site['markers'] or not 0 <= value < 40 for value in marker_ids.values())
-                or set(marker_ids.values()).intersection(value + 10 for value in marker_ids.values())):
+                or set(ids).intersection(value + 10 for value in ids)):
             raise ValueError('Use one DICT_4X4_50 ID (0–39) per role, avoid ID+10 side-marker collisions and list each ID in assembly_order')
     if swap_mirrors:
         marker_ids['reference_mirror'], marker_ids['adjustable_mirror'] = marker_ids['adjustable_mirror'], marker_ids['reference_mirror']
@@ -165,7 +172,7 @@ def plan(layout=LAYOUT, site=None, *, swap_mirrors=False):
     return report
 
 
-def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smooth=False):
+def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smooth=False, transit_only=False):
     """Export tasks for measured parts with the requested motion speed scale."""
     if not 1. <= speed_scale <= 3.:
         raise ValueError("速度倍率必须在 1 到 3 之间")
@@ -206,7 +213,7 @@ def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smoot
             "source": {"mode": "hik", "manual_xy": {"x_mm": 0., "y_mm": 0.}},
             "adaptive_observation": True,
             "motion_speed_limit_mm_s": max(30., 20. * speed_scale),
-            "wrist_speed_deg_s": 10. * speed_scale,
+            "wrist_speed_deg_s": 10. if transit_only else 10. * speed_scale,
             "release_speed_mm_s": 5.,
             "grasp_yaw_adjustment_deg": float(finite(marker["grasp_yaw_adjustment_deg"], (),
                                                      "grasp_yaw_adjustment_deg")),
@@ -218,13 +225,24 @@ def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smoot
             "overhead": overhead,
         }
         profile = tasks[marker_id]["profile"]
+        # Avoid starting the loaded lift at the fast empty-retreat rate.
+        if transit_only:
+            profile["retreat_mm_s"] = profile["lift_mm_s"]
         for field in profile:
+            if transit_only and field not in {"observation_mm_s", "transfer_mm_s", "retreat_mm_s"}:
+                continue
             if field.endswith("_mm_s"):
                 profile[field] *= speed_scale
         if smooth:
+            if transit_only:
+                # Check the measured entry at the requested rate before retiming it.
+                empty_rate = min(40., 20. * speed_scale)
+                profile.update(observation_mm_s=empty_rate, retreat_mm_s=empty_rate,
+                               grasp_clearance_mm_s=20., lift_mm_s=20.)
+                profile["split_long_moves"] = True
             tasks[marker_id].update(combine_observation_motion=True,
                                     combine_transfer_motion=True,
-                                    clearance_transit_mm_s=profile["transfer_mm_s"])
+                                    clearance_transit_mm_s=20. if transit_only else profile["transfer_mm_s"])
     if problems:
         raise ValueError("；".join(problems))
     if not tasks or (selected is not None and set(selected) != set(tasks)):
@@ -233,6 +251,44 @@ def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smoot
     for marker_id, job in tasks.items():
         (directory / f"task-id{marker_id:02d}.json").write_text(
             json.dumps(job, indent=2) + "\n", encoding="utf-8")
+
+
+def check_captured_pickup_reach(model, site, observations, order):
+    """Reject poses outside the vertical-tool reach bound before starting PhysX."""
+    tool = site.get('simulation_tool')
+    if tool is None:
+        return
+    # Joint 3 rotates the link-4 offset perpendicular to the link-3
+    # translation, so the shoulder-to-elbow distance is constant.
+    upper_arm = np.hypot(np.linalg.norm(model.body('link3').pos), np.linalg.norm(model.body('link4').pos))
+    forearm = np.linalg.norm(model.body('link5').pos) + np.linalg.norm(model.body('link6').pos)
+    wrist = model.body('link7')
+    wrist_axis = Rotation.from_quat(wrist.quat[[1, 2, 3, 0]]).apply([0., 0., 1.])
+    wrist_axial = wrist.pos @ wrist_axis
+    wrist_radial = np.linalg.norm(wrist.pos - wrist_axial * wrist_axis)
+    # A downward TCP puts the wrist above the pinch point by the axial
+    # wrist offset and the controller TCP extension combined.
+    heights = [float(tool['observation_tcp_z_mm']), float(tool['transfer_tcp_z_mm'])]
+    shoulder_z = model.body('link1').pos[2]
+    height = max(heights, key=lambda z: abs((z + tool['tcp_offset_mm']) / 1000. + wrist_axial - shoulder_z))
+    vertical = (height + tool['tcp_offset_mm']) / 1000. + wrist_axial - shoulder_z
+    radius_squared = (upper_arm + forearm) ** 2 - vertical ** 2
+    max_radius_mm = 1000. * (np.sqrt(max(radius_squared, 0.)) + wrist_radial)
+    crosscheck = site.get('camera_crosscheck', {}).get('d435_minus_hik_xy_mm', [0., 0.])
+    coarse_allowance_mm = np.linalg.norm(finite(crosscheck, (2,), 'camera crosscheck XY')) + .5
+    rejected = []
+    for marker_id in order:
+        key = str(marker_id)
+        observation = observations[key]
+        pinch_offset = finite(site['markers'][key]['grasp']['marker_to_pinch_mm'], (3,), 'grasp offset')
+        pickup = np.asarray(observation['xy_mm']) + rotation_xy(observation['yaw_deg']) @ pinch_offset[:2]
+        radius_mm = np.linalg.norm(pickup)
+        if radius_squared < 0. or radius_mm > max_radius_mm + coarse_allowance_mm:
+            rejected.append(f'ID {marker_id:02d} 半径 {radius_mm:.1f} mm')
+    if rejected:
+        raise ValueError(f'PICKUP_OUTSIDE_VERTICAL_REACH: {", ".join(rejected)}。'
+                         f'TCP Z={height:g} mm 时，模型水平半径上界为 {max_radius_mm:.1f} mm。'
+                         '请将这些器件向基座移近后重新海康初扫。')
 
 
 def isaac_capture_config(snapshot, report, site, selected=None, layout=LAYOUT):
@@ -323,6 +379,8 @@ def isaac_capture_config(snapshot, report, site, selected=None, layout=LAYOUT):
             'close_mm': spec['grasp']['close_mm'],
         }
     config['staging_poses'] = staging
+    if snapshot is not None:
+        check_captured_pickup_reach(model, site, measured, order)
     air_speed = site.get('workflow', {}).get('simulation_air_speed_scale', {})
     if (not isinstance(air_speed, dict) or set(air_speed) - {'lift', 'transfer', 'retreat'}
             or any(type(value) not in (int, float) or not 1. <= value <= 1.25
@@ -347,6 +405,8 @@ def main():
     parser.add_argument("--snapshot", type=Path, help="Grouped Hikrobot overhead.json to import into Isaac")
     parser.add_argument("--write-isaac-config", type=Path, help="Create an Isaac configuration for the captured bench")
     parser.add_argument("--speed-scale", type=float, default=1., help="Motion speed multiplier from 1 to 3")
+    parser.add_argument("--transit-only", action="store_true",
+                        help="Scale observation, horizontal transfer and empty retreat speeds only")
     parser.add_argument("--smooth", action="store_true", help="Combine travel and rotation at observation and transfer heights, and speed up the upper descent")
     parser.add_argument("--part", type=int, action="append",
                         help="Export a chosen ID, repeat to select multiple IDs")
@@ -369,7 +429,8 @@ def main():
                 out.write(json.dumps(config, indent=2, allow_nan=False) + '\n')
             print(f"Isaac 初始位姿已写入 {args.write_isaac_config}")
         elif args.write_tasks:
-            write_tasks(args.write_tasks, report, site, args.part, args.speed_scale, smooth=args.smooth)
+            write_tasks(args.write_tasks, report, site, args.part, args.speed_scale, smooth=args.smooth,
+                        transit_only=args.transit_only)
             print(f"抓放任务已写入 {args.write_tasks}")
         else:
             print(json.dumps(report, indent=2))

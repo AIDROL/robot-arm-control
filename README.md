@@ -1,6 +1,6 @@
 # Michelson Sim-to-Real
 
-This project uses an xArm 7, a G2 gripper, an overhead Hikrobot camera, and a wrist-mounted D435 to assemble a Michelson interferometer. The current hardware task places mirror mounts 22 and 21 and beam splitter 03, with slots reserved for the laser source and detector. The Isaac simulation includes the complete optical layout and fixed FAT alignment.
+This project uses an xArm 7, a G2 gripper, an overhead Hikrobot camera, and a wrist-mounted D435 to assemble a Michelson interferometer. The current hardware task places mirror mounts 22 and 21 and beam splitter 04, with slots reserved for the laser source and detector. The Isaac simulation includes the complete optical layout and fixed FAT alignment.
 
 ## Project Demo
 

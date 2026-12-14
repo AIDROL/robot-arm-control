@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Use verified M02 profile. No action is the default.
+set -euo pipefail
+unset PYTHONPATH
+export PYTHONDONTWRITEBYTECODE=1
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+site="$here/config/site/profiles/M02"
+job="$site/problem.json"
+reference="$site/reference.json"
+tool="$here/run-id1"
+[[ $# == 1 ]] || { echo 'Usage: bash hardware/id1_pick_place/run-m02 {check|locate|plan|auto|auto-preview|resume-plan|resume|resume-preview}' >&2; exit 2; }
+case "$1" in
+  check|locate) action=("$1") ;;
+  plan|resume-plan) action=(plan) ;;
+  auto|auto-preview|resume|resume-preview)
+    [[ -t 0 ]] || { echo '实机调试需要现场交互终端' >&2; exit 2; }
+    action=(run --batch-auto)
+    if [[ $1 == auto-preview || $1 == resume-preview ]]; then action+=(--preview); fi ;;
+  *) echo '请选择 check、locate、plan、auto、auto-preview、resume-plan、resume 或 resume-preview' >&2; exit 2 ;;
+esac
+if [[ $1 == resume || $1 == resume-plan || $1 == resume-preview ]]; then
+  action+=(--resume-after 21)
+  echo '仅适用于已放置 ID21、其余三件尚未搬运的情况。复核 ID21 在目标位，重新规划 01、04、22。'
+fi
+if [[ $1 == locate ]]; then exec "$tool" locate --problem "$job"; fi
+if [[ $1 != check ]]; then
+  echo '取放顺序由本轮六标位置和整轮预检决定，路径包含空爪返回基座 −Y 待机位。'
+  echo '请求速度（mm/s） 观察、搬运和空爪撤离 40，取放上段和抬升 20，末段与试提 5。'
+  action+=(--measured-pickups --scene-reference "$reference" --adaptive-m02)
+  "$tool" status
+fi
+exec "$tool" "${action[@]}" --smooth --speed-scale 2 --transit-only --problem "$job"

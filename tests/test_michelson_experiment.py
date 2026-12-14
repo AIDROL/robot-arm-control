@@ -34,7 +34,7 @@ class FullMichelsonTests(unittest.TestCase):
         marker['marker_size_mm'] = 24.
         marker['grasp']['close_mm'] = 48
         problem['markers']['19'] = marker
-        problem['assembly_order'] = [19, 3, 21]
+        problem['assembly_order'] = [19, 4, 21]
         report = plan(site=problem)
         with TemporaryDirectory() as temporary:
             tasks = Path(temporary) / 'tasks'
@@ -97,6 +97,19 @@ class FullMichelsonTests(unittest.TestCase):
             np.testing.assert_allclose(marker, site.xpos)
             np.testing.assert_allclose(grasp - marker, [0., 0., -.04])
 
+    def test_captured_parts_outside_vertical_tcp_reach_are_reported_together(self):
+        root = Path(__file__).resolve().parents[1]
+        problem = json.loads((root / 'configs/probe/michelson.json').read_text())
+        observations = json.loads((root / 'configs/examples/overhead.json').read_text())
+        observations['22']['xy_mm'] = [391.090, -441.204]
+        observations['4']['xy_mm'] = [536.286, -361.023]
+        report = plan(site=problem)
+        with TemporaryDirectory() as temporary:
+            capture = Path(temporary) / 'overhead.json'
+            capture.write_text(json.dumps(observations))
+            with self.assertRaisesRegex(ValueError, r'PICKUP_OUTSIDE_VERTICAL_REACH.*ID 22.*ID 04'):
+                isaac_capture_config(capture, report, problem)
+
     def test_splitter_marker_aligned_with_carrier_and_keeps_optical_heading(self):
         problem_path = Path(__file__).resolve().parents[1] / 'configs/probe/michelson.json'
         problem = json.loads(problem_path.read_text())
@@ -108,6 +121,7 @@ class FullMichelsonTests(unittest.TestCase):
         model = make_scene(config, targets)
         data = mujoco.MjData(model)
         mujoco.mj_kinematics(model, data)
+        self.assertEqual(config['bench_capture']['marker_ids']['pinhole'], 4)
         body_rotation = data.body('pinhole').xmat.reshape(3, 3)
         marker_rotation = data.site('pinhole_top_marker').xmat.reshape(3, 3)
         tile_rotation = data.geom('pinhole_top_aruco_white').xmat.reshape(3, 3)
@@ -115,7 +129,7 @@ class FullMichelsonTests(unittest.TestCase):
         base_rotation = data.body('link_base').xmat.reshape(3, 3)
         base_marker_x = base_rotation.T @ marker_rotation[:, 0]
         self.assertAlmostEqual(np.rad2deg(np.arctan2(base_marker_x[1], base_marker_x[0])),
-                               problem['markers']['3']['initial_pose']['yaw_deg'])
+                               problem['markers']['4']['initial_pose']['yaw_deg'])
         normal = data.site('pinhole_optical_axis').xmat.reshape(3, 3)[:, 2]
         optical_line_in_marker = marker_rotation.T @ np.cross([0., 0., 1.], normal)
         self.assertAlmostEqual(np.rad2deg(np.arctan2(optical_line_in_marker[1], optical_line_in_marker[0])) % 180., 45.)

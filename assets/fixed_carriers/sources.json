@@ -1,0 +1,27 @@
+{
+  "converter": "Isaac Sim HOOPS CAD, LOD 2, BossExtrude6 carrier shell",
+  "axes": "Body (X,Y,Z) = CAD (X,-Z,Y) about shell bounds centre, metres",
+  "top_label": "60 mm STEP label. White raised code uses each source tag’s upper STEP faces and 1.5 mm relief above the recessed black plate. The shell’s CAD top rim is white.",
+  "parts": {
+    "04": {
+      "source": "ID04.STEP",
+      "step_sha256": "e0fa5c22c71b8d9ba25684f8b5602c45b18e871e2319e9eeb90e68f87dd83542",
+      "mesh_sha256": "8cfe9f2352dbe9522b2e82a9b25a36cc1e0b189bf0c6d8cf46a1c4cb392d82b2"
+    },
+    "21": {
+      "source": "ID21.STEP",
+      "step_sha256": "4bf35d2593831e76106e102897c4e415d7c1fb408c543cfa3845e2865aaecf4f",
+      "mesh_sha256": "6ab43359453af9fbc8bd8afb6f504885d020bf5163e501e428d0a2d6e8c44f2a"
+    },
+    "22": {
+      "source": "ID22.STEP",
+      "step_sha256": "94353eda071b2b5c903316cb1bd3c7fda37f31cce976dac3a58300d532526c37",
+      "mesh_sha256": "1822fc00c6e924945fdad74d8796f96c1dfde139448b6233ce7738b122cea3b0"
+    },
+    "01": {
+      "source": "Simulation proxy derived from the ID04 outer carrier and rim; no ID01 STEP available",
+      "relief": "DICT_4X4_50 ID 1, 60 mm pattern, white cells raised 1.5 mm",
+      "mesh_sha256": "e23282d16d879d5e3f280a922ac4225878675d655355e6d88e2f5a89b6b9b833"
+    }
+  }
+}

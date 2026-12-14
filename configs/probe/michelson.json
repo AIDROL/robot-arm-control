@@ -4,7 +4,7 @@
   "assembly_order": [
     22,
     21,
-    3
+    4
   ],
   "registration_status": "confirmed",
   "camera_crosscheck_verified": true,
@@ -28,7 +28,7 @@
     "base_mounting_height_mm": 8.0
   },
   "markers": {
-    "3": {
+    "4": {
       "role": "splitter",
       "simulation_body": "pinhole",
       "marker_size_mm": null,

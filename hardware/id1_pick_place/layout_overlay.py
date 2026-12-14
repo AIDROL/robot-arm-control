@@ -23,8 +23,8 @@ def render_layout(image, calibration, report, table_z_mm):
         cv2.putText(photo, value, origin, cv2.FONT_HERSHEY_SIMPLEX, size, color, 1, cv2.LINE_AA)
 
     components = report["components"]
-    names = {"splitter": "ID 03  Splitter", "reference_mirror": "ID 21  Reference mirror",
-             "adjustable_mirror": "ID 22  Mirror", "laser": "Laser  RESERVED", "detector": "Screen  RESERVED"}
+    names = {"splitter": "Splitter", "reference_mirror": "Reference mirror",
+             "adjustable_mirror": "Mirror", "laser": "Laser  RESERVED", "detector": "Screen  RESERVED"}
     centers = {role: np.array([row["target"]["x_mm"], row["target"]["y_mm"]]) if "target" in row
                else np.asarray(row["optical_center_base_xy_mm"]) for role, row in components.items()}
     origin = components["splitter"]["optical_center_base_xy_mm"]
@@ -37,6 +37,8 @@ def render_layout(image, calibration, report, table_z_mm):
     for role, xy in centers.items():
         target = components[role].get("target")
         label = names[role]
+        if "marker_id" in components[role]:
+            label = f"ID {components[role]['marker_id']:02d}  {label}"
         coordinates = f"({xy[0]:.0f}, {xy[1]:.0f}) mm"
         center = project([xy])[0]
         x, y = map(int, center)

@@ -21,6 +21,9 @@ class XArm:
         self.sdk = sdk
         self.config = config
         self.supervised = False
+        # Set for a planned batch, including its supervised live segments.
+        self.chain_canceled = None
+        self.diagnose_remote_tcp = True
         self.supervised_pick_test = False
         self.supervised_force_authorized = False
         self.authorize = authorize
@@ -47,7 +50,9 @@ class XArm:
         from xarm.wrapper import XArmAPI
 
         sdk = XArmAPI(config.robot_ip, is_radian=True, do_not_open=True, check_tcp_limit=True,
-                      check_joint_limit=True, check_cmdnum=True, enable_report=True, report_type="rich")
+                      check_joint_limit=True, check_cmdnum=True, enable_report=True, report_type="rich",
+                      # Status and planning connections must not reconfigure the tool bus.
+                      baud_checkset=gripper_authorize is not None)
         device = cls(sdk, config, authorize, gripper_authorize=gripper_authorize)
         report_ready = Event()
 
@@ -200,21 +205,141 @@ class XArm:
             raise ArmError("JOINT_LIMIT")
         return joints
 
+    def _segment_samples(self, start, goal):
+        start, goal = checked_transform(start), checked_transform(goal)
+        delta = goal[:3, 3] - start[:3, 3]
+        rv = Rotation.from_matrix(start[:3, :3].T @ goal[:3, :3]).as_rotvec()
+        steps = max(1, ceil(np.linalg.norm(delta) / self.config.motion.path_step_m),
+                    ceil(np.linalg.norm(rv) / self.config.motion.path_step_rad))
+        for fraction in np.linspace(0., 1., steps + 1)[1:]:
+            yield transform(start[:3, :3] @ Rotation.from_rotvec(fraction * rv).as_matrix(),
+                            start[:3, 3] + fraction * delta)
+
+    def _check_chain_cancel(self):
+        if self.chain_canceled is not None and self.chain_canceled():
+            raise ArmError("JOB_CANCELED")
+
+    def _check_start(self, before, joints):
+        self._check_chain_cancel()
+        self._idle(ready=True)
+        self._check_configured_setup()
+        after = self.read_tcp_pose()
+        if (np.linalg.norm(after[:3, 3] - before[:3, 3]) > .0005
+                or rotation_error(before, after) > .005
+                or np.max(np.abs(self.read_joint_angles() - joints)) > .005):
+            raise ArmError('CONTROLLER_PREVIEW_POSITION_CHANGED')
+
+    def _continuous_ik_angles(self, prior, raw):
+        """Recover J1/J7 turn counts only for principal-value SDK replies.
+
+        Never wrap joint feedback, joint commands or the measured reference.
+        The returned values seed IK/FK checks only. Live moves are Cartesian.
+        """
+        solution = raw.copy()
+        for axis in (0, 6):
+            if (abs(raw[axis]) <= np.pi + 1e-6 and abs(prior[axis]) >= np.pi - .17
+                    and abs(abs(raw[axis]-prior[axis])-2*np.pi) <= .17):
+                solution[axis] += np.copysign(2*np.pi, prior[axis]-raw[axis])
+        if not np.array_equal(solution, raw):
+            self._joint_limits(solution)
+        return solution
+
+    def _continuous_chain(self, start, joints, steps, *, live):
+        """Validate a sampled joint branch. A virtual result never authorizes a live move."""
+        if tuple(getattr(self.sdk, "version_number", ())) < (2, 7, 103):
+            raise ArmError("SEEDED_IK_UNSUPPORTED")
+        self._check_chain_cancel()
+        self._joint_limits(joints)
+        self.check_workspace(start)
+        motion = self.config.motion
+        segments = []
+        for index, (label, goal, _, _) in enumerate(steps):
+            self._idle(ready=True)
+            self._check_configured_setup()
+            warnings = 0
+            principal_samples = 0
+            peak = 0.
+            for count, sample in enumerate(self._segment_samples(start, goal), 1):
+                self._check_chain_cancel()
+                target = sdk_pose(sample)
+                # The TCP query has no reference-joints argument. For later legs
+                # collect its result from rest, then require firmware chain preview.
+                if live or index == 0:
+                    self.check_workspace(sample)
+                elif self.diagnose_remote_tcp:
+                    limit = self._call("is_tcp_limit", target, is_radian=True)
+                    if type(limit) is not bool:
+                        raise ArmError("INVALID_TCP_LIMIT_FEEDBACK")
+                    warnings += int(limit)
+                try:
+                    solution = self._call("get_inverse_kinematics", target, input_is_radian=True,
+                                          return_is_radian=True, ref_angles=joints.tolist())
+                    q = np.asarray(solution, dtype=float)
+                    if q.shape != (7,) or not np.isfinite(q).all():
+                        raise ArmError("INVALID_KINEMATICS")
+                    self._joint_limits(q)
+                    if not self.diagnose_remote_tcp:
+                        raw = q
+                        q = self._continuous_ik_angles(joints, raw)
+                        principal_samples += int(not np.array_equal(raw, q))
+                    jump = float(np.max(np.abs(q - joints)))
+                    # Same per-sample bound as the reviewed execute_five route.
+                    if jump > .17:
+                        axis = int(np.argmax(np.abs(q - joints))) + 1
+                        self._event('ik_branch_change', segment=label, sample=count, axis=axis,
+                                    xyz_mm=np.round(target[:3], 3).tolist(),
+                                    previous_deg=np.rad2deg(joints).tolist(),
+                                    solution_deg=np.rad2deg(q).tolist())
+                        raise ArmError("IK_BRANCH_CHANGE",
+                                       f"J{axis} {jump:.4f} rad, {label}, sample {count}")
+                    fk = self._forward_pose(q)
+                    if (np.linalg.norm(fk[:3, 3] - sample[:3, 3]) > motion.position_tolerance_m
+                            or rotation_error(fk, sample) > motion.rotation_tolerance_rad):
+                        raise ArmError("IK_FK_MISMATCH")
+                except ArmError as error:
+                    ik_rejected = (getattr(error, "vendor_method", None) == "get_inverse_kinematics"
+                                   and error.vendor_code == 10)
+                    if ik_rejected:
+                        error.failed_pose_xyz_mm = np.round(target[:3], 3).tolist()
+                        error.failed_pose_rpy_deg = np.round(np.rad2deg(target[3:]), 3).tolist()
+                        error.args = (f'{error}; {label}, sample {count}, '
+                                      f'XYZ={error.failed_pose_xyz_mm} mm, seeded IK',)
+                    if live or not (ik_rejected or error.code in {"JOINT_LIMIT", "IK_BRANCH_CHANGE"}):
+                        raise
+                    failure = ArmError("CONTROLLER_PREVIEW_REJECTED", f"{label}, sample {count}: {error}")
+                    failure.step_index = index
+                    raise failure from error
+                peak = max(peak, jump)
+                joints = q
+            segments.append(dict(stage=label, samples=count, static_tcp_limits=warnings,
+                                 end_joints_deg=np.rad2deg(joints).tolist(), principal_samples=principal_samples,
+                                 static_tcp_queried=bool(live or index == 0 or self.diagnose_remote_tcp),
+                                 peak_joint_step_rad=peak))
+            start = goal
+        return joints if live else segments
+
     def check_path(self, waypoints, *, contact_last=False, contact_first=False):
         poses = tuple(waypoints)
         if self.supervised and not (contact_last or contact_first):
             if not poses:
                 raise ArmError('INVALID_PATH')
+            if self.initialized and self.chain_canceled is not None and len(poses) > 1:
+                # A refined path starting at the measured TCP needs the same
+                # continuous IK branch, TCP checks and FK verification as move_pose.
+                # Virtual waypoints (e.g. a future trial) have no measured seed.
+                actual = self.read_tcp_pose()
+                start = checked_transform(poses[0])
+                if (np.linalg.norm(start[:3, 3] - actual[:3, 3]) <= .0005
+                        and rotation_error(start, actual) <= .005):
+                    before = self.read_joint_angles()
+                    steps = [('measured_path', point, None, None) for point in poses[1:]]
+                    solution = self._continuous_chain(actual, before, steps, live=True)
+                    self._check_start(actual, before)
+                    return solution
             joints = self.validate_pose(poses[0])
             for start, goal in zip(poses, poses[1:]):
-                start, goal = checked_transform(start), checked_transform(goal)
-                delta = goal[:3,3] - start[:3,3]
-                rv = Rotation.from_matrix(start[:3,:3].T @ goal[:3,:3]).as_rotvec()
-                steps = max(1, ceil(np.linalg.norm(delta)/self.config.motion.path_step_m),
-                            ceil(np.linalg.norm(rv)/self.config.motion.path_step_rad))
-                for fraction in np.linspace(0., 1., steps + 1)[1:]:
-                    sample = transform(start[:3,:3] @ Rotation.from_rotvec(fraction*rv).as_matrix(),
-                                       start[:3,3] + fraction*delta)
+                for sample in self._segment_samples(start, goal):
+                    self._check_chain_cancel()
                     joints = self.validate_pose(sample)
             return joints
         validate_path(poses, self.config, contact_last=contact_last, contact_first=contact_first, carrying=self.carrying)
@@ -241,36 +366,86 @@ class XArm:
 
     def preview_cartesian_chain(self, steps):
         """Ask firmware to check successive poses from its virtual intermediate state."""
-        if tuple(self.sdk.version_number) < (1, 11, 100):
+        if tuple(getattr(self.sdk, "version_number", ())) < (1, 11, 100):
             raise ArmError('CONTROLLER_PREVIEW_UNSUPPORTED')
         self._idle(ready=True)
         self._check_configured_setup()
         before, _ = self.read_settled_pose()
         joints = self.read_joint_angles()
-        for index, (label, pose, speed, acceleration) in enumerate(steps):
-            # 1 starts from measured joints, 3 carries the virtual state forward,
-            # 2 checks the final leg and restores the virtual state to measured.
-            mode = 1 if index == 0 else (2 if index == len(steps) - 1 else 3)
+        if not steps:
+            raise ArmError("INVALID_PATH")
+        diagnostics = []
+        preview_error = None
+        try:
+            if self.supervised:
+                diagnostics = self._continuous_chain(before, joints, steps, live=False)
+                self._check_start(before, joints)
+            for index, (label, pose, speed, acceleration) in enumerate(steps):
+                self._check_chain_cancel()
+                # 1 starts from measured joints, 3 carries the virtual state forward,
+                # 2 checks the final leg and restores the virtual state to measured.
+                mode = 1 if index == 0 else (2 if index == len(steps) - 1 else 3)
+                checked_at = self.clock()
+                try:
+                    self._call('set_position', *sdk_pose(pose), speed=1000. * speed,
+                               mvacc=1000. * acceleration, radius=-1, wait=False,
+                               is_radian=True, only_check_type=mode)
+                except ArmError as error:
+                    if error.code != 'SDK_ERROR':
+                        raise
+                    # Snapshot the check-only subcode before any more SDK calls.
+                    # A generic SDK return (e.g. 1) does not identify the rejecting leg.
+                    raw = getattr(self.sdk, 'only_check_result', None)
+                    check_result = int(raw) if isinstance(raw, (int, np.integer)) and not isinstance(raw, bool) else None
+                    xyz = np.round(pose[:3, 3] * 1000., 3).tolist()
+                    record = dict(segment=label, step_index=index, only_check_type=mode,
+                                  vendor_code=error.vendor_code, check_result=check_result,
+                                  check_seconds=round(self.clock() - checked_at, 4),
+                                  xyz_mm=xyz, speed_mm_s=round(speed * 1000., 6),
+                                  acceleration_mm_s2=round(acceleration * 1000., 6))
+                    # Only mode 1 starts from the measured arm. Later checks
+                    # use the firmware's intermediate posture, not these joints.
+                    if index == 0:
+                        record.update(start_tcp_mm_rad=sdk_pose(before),
+                                      start_joints_deg=np.rad2deg(joints).tolist())
+                    if diagnostics:
+                        record['ik_peak_step_deg'] = float(np.rad2deg(diagnostics[index]['peak_joint_step_rad']))
+                    self._event('controller_preview_failed', **record)
+                    reason = {21: 'kinematic error', 24: 'speed exceeds limit'}.get(check_result)
+                    detail = (f'check-only {label}, step={index}, mode={mode}, XYZ={xyz} mm, '
+                              f'speed={speed * 1000.:g} mm/s, {error}, check_result={check_result}, '
+                              f'check_seconds={record["check_seconds"]}')
+                    if reason:
+                        detail += f' ({reason})'
+                    # Only known path/speed rejections may enter route selection or speed retry.
+                    if error.vendor_code != 1 or check_result not in (21, 24):
+                        error.preview_failure = record
+                        error.args = (detail,)
+                        raise
+                    rejected = ArmError('CONTROLLER_PREVIEW_REJECTED', detail)
+                    rejected.preview_failure = record
+                    rejected.step_index = index
+                    rejected.check_result = check_result
+                    raise rejected from error
+                if diagnostics:
+                    diagnostics[index].update(step_index=index, only_check_type=mode,
+                                              speed_mm_s=round(1000. * speed, 6),
+                                              check_seconds=round(self.clock() - checked_at, 4))
+                    self._event('controller_preview_checked', **diagnostics[index])
+        except ArmError as error:
+            preview_error = error
+            raise
+        finally:
             try:
-                self._call('set_position', *sdk_pose(pose), speed=1000. * speed,
-                           mvacc=1000. * acceleration, radius=-1, wait=False,
-                           is_radian=True, only_check_type=mode)
-            except ArmError as error:
-                check_result = self.sdk.only_check_result
-                xyz = np.round(pose[:3, 3] * 1000., 2).tolist()
-                reason = {21: 'kinematic error', 24: 'speed exceeds limit'}.get(check_result)
-                detail = f'{label}, XYZ={xyz} mm, speed={speed * 1000.:g} mm/s: {error}, check_result={check_result}'
-                if reason:
-                    detail += f' ({reason})'
-                rejected = ArmError('CONTROLLER_PREVIEW_REJECTED', detail)
-                rejected.step_index = index
-                rejected.check_result = check_result
-                raise rejected from error
-        after, _ = self.read_settled_pose()
-        if (np.linalg.norm(after[:3, 3] - before[:3, 3]) > .0005
-                or rotation_error(before, after) > .005
-                or np.max(np.abs(self.read_joint_angles() - joints)) > .005):
-            raise ArmError('CONTROLLER_PREVIEW_POSITION_CHANGED')
+                self.read_settled_pose()
+                self._check_start(before, joints)
+            except ArmError as status_error:
+                if preview_error is not None:
+                    status_error.args = (f'{status_error}; preceding preview: {preview_error}',)
+                    if hasattr(preview_error, 'preview_failure'):
+                        status_error.preview_failure = preview_error.preview_failure
+                raise
+        return diagnostics
 
     def set_load_state(self, carrying):
         """Switch only to a fully specified, reviewed payload while stationary."""
@@ -352,7 +527,8 @@ class XArm:
         if not 0 < acceleration <= motion.acceleration_m_s2:
             raise ArmError("ACCELERATION_LIMIT")
         current = self.read_tcp_pose()
-        self._joint_limits(self.read_joint_angles())
+        start_joints = self.read_joint_angles()
+        self._joint_limits(start_joints)
         if contact or contact_first:
             # Retain the planned Z but take the same XY and orientation as the
             # latest measured start. Reject drift beyond the settled tolerance.
@@ -363,7 +539,15 @@ class XArm:
             vertical_goal = current.copy()
             vertical_goal[2, 3] = pose[2, 3]
             pose = vertical_goal
-        self.check_path([current, pose], contact_last=contact, contact_first=contact_first)
+        if self.supervised and self.chain_canceled is not None:
+            self._check_configured_setup()
+            if contact or contact_first:
+                validate_path((current, pose), self.config, contact_last=contact, contact_first=contact_first,
+                              carrying=self.carrying)
+            self._continuous_chain(current, start_joints, [("live", pose, speed, acceleration)], live=True)
+            self._check_start(current, start_joints)
+        else:
+            self.check_path([current, pose], contact_last=contact, contact_first=contact_first)
         path_monitor = None
         timeout = motion.timeout_s
         if self.supervised:
@@ -386,6 +570,10 @@ class XArm:
                 if position_error > .003 or orientation_error > np.deg2rad(1):
                     raise ArmError('UNEXPECTED_PATH_DEVIATION',
                                    f'position={position_error * 1000:.3f} mm, orientation={np.rad2deg(orientation_error):.3f} deg')
+        # Live IK can take several seconds. Recheck the hold after planning,
+        # before issuing the first motion command for this loaded leg.
+        if self.supervised and self.carrying and monitor is not None:
+            monitor()
         self._before_motion(deadline)
         target = sdk_pose(pose)
         self._write("set_position", *target, speed=speed * 1000., mvacc=acceleration * 1000.,
@@ -548,7 +736,8 @@ class XArm:
         previous = None
         last_speed_report = self.report_time
         speed_samples = 0
-        peak_tcp_mm_s = peak_j7_rad_s = 0.
+        peak_tcp_mm_s = 0.
+        peak_joint_rad_s = np.zeros(7)
         record_speed = self.emit is not None and (pose is not None or joints is not None)
         while self.clock() < end:
             if validate_motion:
@@ -589,9 +778,9 @@ class XArm:
                 last_speed_report = report_time
                 tcp = getattr(self.sdk, "realtime_tcp_speed", np.nan)
                 joints_speed = getattr(self.sdk, "realtime_joint_speeds", ())
-                if len(joints_speed) == 7 and np.isfinite([tcp, joints_speed[6]]).all():
+                if len(joints_speed) == 7 and np.isfinite([tcp, *joints_speed]).all():
                     peak_tcp_mm_s = max(peak_tcp_mm_s, abs(tcp))
-                    peak_j7_rad_s = max(peak_j7_rad_s, abs(joints_speed[6]))
+                    peak_joint_rad_s = np.maximum(peak_joint_rad_s, np.abs(joints_speed))
                     speed_samples += 1
             idle = self.state(ready=validate_motion) in (0, 2) and self._call("get_cmdnum") == 0
             at_pose = pose is None or (np.linalg.norm(current[:3, 3] - pose[:3, 3]) <= motion.position_tolerance_m
@@ -605,7 +794,8 @@ class XArm:
                         and np.max(np.abs(angles - last_angles)) <= motion.settle_speed_rad_s * dt):
                     if speed_samples:
                         self._event("motion_speed_feedback", samples=speed_samples,
-                                    peak_tcp_mm_s=peak_tcp_mm_s, peak_j7_deg_s=float(np.rad2deg(peak_j7_rad_s)))
+                                    peak_tcp_mm_s=peak_tcp_mm_s, peak_j7_deg_s=float(np.rad2deg(peak_joint_rad_s[6])),
+                                    peak_joint_deg_s=np.rad2deg(peak_joint_rad_s).tolist())
                     return current, self.clock()
             previous = (current, angles, now) if idle and at_pose and at_joints else None
             self.pause(.05)

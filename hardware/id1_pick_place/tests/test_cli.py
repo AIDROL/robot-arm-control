@@ -98,6 +98,11 @@ def test_automatic_confirmation_modes_require_supervised_pick_place(argv):
     ('auto_once', 'cancel'),
     ('auto_once', 'camera_startup_retry'),
     ('auto_once', 'camera_startup_failed'),
+    ('auto_once', 'refined_speed_limit'),
+    ('auto_once', 'refined_capped'),
+    ('auto_once', 'refined_entry'),
+    ('auto_once', 'refined_persistent_speed_limit'),
+    ('auto_once', 'refined_kinematic_limit'),
     ('step_by_step', None),
     ('grasp_only', None),
     ('grasp_only', 'preview'),
@@ -136,10 +141,16 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
     })
     if fault == 'clearance_transit':
         cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'clearance_transit_mm_s': 40.})})
-    refined = fault in ('refined_speed_limit', 'refined_persistent_speed_limit', 'refined_kinematic_limit')
+    refined = fault in ('refined_speed_limit', 'refined_persistent_speed_limit', 'refined_kinematic_limit', 'refined_capped', 'refined_entry')
     if refined:
+        profiles = cfg.motion.pregrasp_profiles
+        if fault in ('refined_capped', 'refined_entry'):
+            profiles = profiles.model_copy(update={
+                'conservative': profiles.conservative.model_copy(update={
+                    'grasp_clearance_mm_s': 60. if fault == 'refined_entry' else 40., 'split_long_moves': True})})
         cfg = cfg.model_copy(update={
             'motion': cfg.motion.model_copy(update={
+                'pregrasp_profiles': profiles,
                 'clearance_transit_mm_s': 60., 'speed_mm_s': 60., 'combine_transfer_motion': True,
             }),
             'vision': cfg.vision.model_copy(update={'marker_selection': 'specified_id', 'marker_id': 22}),
@@ -156,6 +167,20 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
             return capture(timeout)
 
         monkeypatch.setattr(camera, 'capture', capture_with_stale_first_observation)
+        # OfflineSDK normally models J7 only. Give the refined-route tests
+        # a reversible pose mapping for the sampled IK/FK consistency check.
+        def inverse(pose, ref_angles=None, **kwargs):
+            return 0, [*(np.asarray(pose[:3]) / 10000.), *(np.asarray(pose[3:]) / 100.), arm.sdk.j7]
+
+        wrist_fk = arm.sdk.get_forward_kinematics
+
+        def forward(q, **kwargs):
+            if not any(q[:6]):
+                return wrist_fk(q, **kwargs)
+            return 0, [*(np.asarray(q[:3]) * 10000.), *(np.asarray(q[3:6]) * 100.)]
+
+        monkeypatch.setattr(arm.sdk, 'get_inverse_kinematics', inverse)
+        monkeypatch.setattr(arm.sdk, 'get_forward_kinematics', forward)
         sdk_position = arm.sdk.set_position
         monkeypatch.setattr(arm.sdk, 'version_number', (2, 8, 2), raising=False)
         monkeypatch.setattr(arm.sdk, 'only_check_result', 0, raising=False)
@@ -166,7 +191,7 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
             if only_check_type == 1 and pose[2] < arm.sdk.pose[2] - 50.:
                 speed = options['speed']
                 checked_descent_speeds.append(speed)
-                if fault != 'refined_speed_limit' or speed > 40.:
+                if fault not in ('refined_speed_limit', 'refined_capped', 'refined_entry') or speed > 40.:
                     arm.sdk.only_check_result = 21 if fault == 'refined_kinematic_limit' else 24
                     return 1
             arm.sdk.only_check_result = 0
@@ -255,7 +280,7 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
         publisher = Mock(return_value=nullcontext())
         monkeypatch.setattr('arm.preview.publish', publisher)
         args.extend(['--preview-dir', str(tmp_path / 'preview')])
-    succeeds = fault in (None, 'camera_startup_retry', 'preview', 'clearance_transit', 'blank_input', 'refined_speed_limit')
+    succeeds = fault in (None, 'camera_startup_retry', 'preview', 'clearance_transit', 'blank_input', 'refined_speed_limit', 'refined_capped', 'refined_entry')
     assert cli.main(args) == (0 if succeeds else 1)
     if fault == 'preview':
         publisher.assert_called_once()
@@ -275,13 +300,25 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
         assert distance == pytest.approx(cfg.motion.pregrasp_clearance_m)
     if refined:
         expected = {'refined_speed_limit': [60., 40.], 'refined_persistent_speed_limit': [60., 40., 20.],
-                    'refined_kinematic_limit': [60.]}
+                    'refined_kinematic_limit': [60.], 'refined_capped': [40.], 'refined_entry': [60., 40.]}
         assert checked_descent_speeds == pytest.approx(expected[fault])
         if succeeds:
             ended = {row['stage']: row for row in events if row.get('event') == 'ended'}
-            assert ended['grasp_clearance']['speed_m_s'] == pytest.approx(.04)
+            if fault == 'refined_entry':
+                legs = [row for row in events if row.get('stage') == 'grasp_clearance' and row.get('event') == 'ended']
+                assert [row['speed_m_s'] for row in legs] == pytest.approx([.04, .06])
+            else:
+                assert ended['grasp_clearance']['speed_m_s'] == pytest.approx(.04)
             assert ended['lower']['speed_m_s'] == pytest.approx(.06)
             assert ended['release_height']['speed_m_s'] == pytest.approx(.004)
+            if fault == 'refined_capped':
+                for name in ('grasp_clearance', 'lift'):
+                    legs = [row for row in events if row.get('stage') == name and row.get('event') == 'ended']
+                    assert len(legs) == (2 if name == 'grasp_clearance' else 14)
+                    assert all(leg['speed_m_s'] == legs[0]['speed_m_s'] for leg in legs)
+                    z = [leg['actual_tcp_m'][2][3] for leg in legs]
+                    assert all((a < b) == (name == 'lift') for a, b in zip(z, z[1:]))
+                    assert max(abs(a - b) for a, b in zip(z, z[1:])) <= 4. * legs[0]['speed_m_s']
             assert any(row.get('stage') == 'depth_measurement' and row.get('event') == 'sample' for row in events)
             assert not any(row.get('stage') == 'align_rgb' for row in events)
         else:

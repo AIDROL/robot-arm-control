@@ -51,6 +51,17 @@ class HandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "初扫不一致"):
             verified_routes(self.root, self.problem_path, captured)
 
+    def test_scene_checks_fixed_screen_and_spare_without_dispatching_them(self):
+        self.problem.update(fixed_screen={"marker_id": 2}, spare_marker={"marker_id": 5})
+        for marker in (2, 5):
+            self.initial[str(marker)] = dict(self.initial["3"], marker_id=marker)
+        current = {int(key): dict(value) for key, value in self.initial.items()}
+        self.assertEqual(set(check_scene(self.problem, self.initial, current)), {2, 3, 5})
+        for marker in (2, 5):
+            with self.assertRaisesRegex(ValueError, f"ID {marker:02d}"):
+                check_scene(self.problem, self.initial, {**current, marker: dict(current[marker], xy_mm=[420., -100.])})
+        self.assertEqual(self.problem["assembly_order"], [3])
+
     def test_scene_change_is_checked_with_wrapped_angles(self):
         observation = {**self.initial["3"], "xy_mm": [401., -100.], "yaw_deg": -179.}
         self.assertEqual(check_scene(self.problem, self.initial, {3: observation}),

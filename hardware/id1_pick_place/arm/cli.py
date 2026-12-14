@@ -139,7 +139,9 @@ def main(argv=None):
     parser.add_argument("--save-frame", action="store_true", help="save RGB-D frame in the run directory")
     parser.add_argument("--follow", action="store_true", help="stream read-pose until interrupted")
     parser.add_argument("--planned-observation-yaw", type=float, help=argparse.SUPPRESS)
+    parser.add_argument("--planned-observation-style", help=argparse.SUPPRESS)
     parser.add_argument("--planned-grasp-flip", type=int, choices=(0, 1), help=argparse.SUPPRESS)
+    parser.add_argument("--park-negative-y", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--planned-route", type=json.loads, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     automatic_trial = args.auto_once or args.confirm_grasp_only
@@ -147,6 +149,10 @@ def main(argv=None):
         not math.isfinite(args.planned_observation_yaw) or not args.supervised or args.command != 'pick-place'
     ):
         parser.error('--planned-observation-yaw requires supervised pick-place and a finite yaw')
+    if args.park_negative_y and (not args.auto_once or args.planned_observation_yaw is None):
+        parser.error('自动返回仅适用于已预检的自动批次末件')
+    if args.planned_observation_style is not None and args.planned_observation_yaw is None:
+        parser.error('缺少预检观察角度')
     if args.planned_route is not None and args.planned_observation_yaw is None:
         parser.error('--planned-route requires supervised pick-place with a batch preview')
     if automatic_trial and (args.command != 'pick-place' or not args.supervised):
@@ -176,7 +182,7 @@ def main(argv=None):
         with (directory / "events.jsonl").open("a", encoding="utf-8") as output:
             output.write(json.dumps(event, default=serializable, allow_nan=False) + "\n")
             output.flush()
-        if (event.get('event') == 'controller_preview_speed_retry'
+        if (event.get('event') in {'controller_preview_speed_retry', 'controller_preview_failed'}
                 or (args.supervised and cfg.grasp.symmetric_180 and event.get('event') == 'j7_selected')):
             print(json.dumps(event, default=serializable, ensure_ascii=False), flush=True)
 
@@ -259,6 +265,9 @@ def main(argv=None):
                         gripper_authorize=lambda: require_authorization(cfg.safety.gripper_motion_enabled, args.authorize_gripper, canceled=canceled),
                     )
                     arm.supervised = args.supervised
+                    if args.planned_observation_yaw is not None:
+                        arm.chain_canceled = canceled
+                        arm.diagnose_remote_tcp = False
                     arm.supervised_pick_test = (args.supervised and args.command in {"pick-test", "pick-place"}
                                                 and cfg.trial.verification_mode == "manual")
                     stack.callback(arm.disconnect)
@@ -402,7 +411,9 @@ def main(argv=None):
                         return approved
                     if stage == 'align':
                         print('该阶段后续 RGB 修正会自动执行，请持续监督。', flush=True)
-                    if stage == 'trial_lift_motion' and arm.supervised_pick_test:
+                    if stage == 'release':
+                        print('松爪前确认底座已平稳落台，无悬空、偏斜或线缆牵拉。确认后输入 MOVE 松爪。', flush=True)
+                    elif stage == 'trial_lift_motion' and arm.supervised_pick_test:
                         print('确认工件持续夹紧且试提路径有净空后输入 MOVE：', flush=True)
                     else:
                         print('确认实际路径和净空后输入 MOVE：', flush=True)
@@ -419,6 +430,7 @@ def main(argv=None):
                                  confirm_lift=confirm_lift if args.command not in {"dry-run", "self-test"} else arm.confirm_lift,
                                  confirm_motion=confirm_motion if args.supervised else None,
                                  auto_once=automatic_trial, planned_observation_yaw=args.planned_observation_yaw,
+                                 planned_observation_style=args.planned_observation_style,
                                  planned_grasp_flip=args.planned_grasp_flip, planned_route=args.planned_route)
                 if args.command == "vision-test" and (args.visualize or args.save_frame):
                     from .visual_debug import render, save_frame
@@ -472,6 +484,9 @@ def main(argv=None):
                     if args.confirm_grasp_only:
                         print('机械臂将自动到观察位、对准并转腕，到工件上方后暂停等待 GRASP。', flush=True)
                     result.update(flow.pick_place())
+                    if args.park_negative_y:
+                        result['park_completed'] = False
+                        result.update(flow.park_after_release())
                 else:
                     value = getattr(flow, args.command.replace("-", "_"))()
                     if args.command == "pick-test":
@@ -489,6 +504,8 @@ def main(argv=None):
     except (Exception, KeyboardInterrupt) as error:
         result.update(status="failed", error_code=getattr(error, "code", type(error).__name__), error=str(error))
         result.update(stop_state)
+        if hasattr(error, 'preview_failure'):
+            result["preview_failure"] = error.preview_failure
         if flow is not None:
             result.update(grasp_verified=flow.grasp_verified, motion_completed=flow.motion_completed,
                           object_gripped=flow.object_gripped, lift_completed=flow.lift_completed, object_lifted=flow.object_lifted)

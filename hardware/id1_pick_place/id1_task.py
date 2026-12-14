@@ -17,7 +17,8 @@ import yaml
 
 from arm.config import PregraspProfile, Settings, Target, Task, Vec3, XY, load_config
 from arm.geometry import ArmError, OBSERVATION_TCP_Z_M, checked_transform, rotation_error
-from arm.pick_place import PickPlace
+from arm.m02 import pickup_reach_warnings, ranked_orders, validate_order
+from arm.pick_place import PickPlace, bound_pick_steps
 from arm.safety import cancellation_signal, controller_lock
 from arm.xarm import XArm
 from bench_handoff import check_scene, verified_routes, write_json
@@ -75,7 +76,7 @@ def apply_validated_rate(job, factor):
     if factor == 1.:
         return job
     speeds = {name: value * factor for name, value in job.profile.model_dump().items()
-              if name.endswith('_mm_s')}
+              if name.endswith('_mm_s') and value is not None}
     transit = job.clearance_transit_mm_s
     return job.model_copy(update={
         'profile': job.profile.model_copy(update=speeds),
@@ -135,7 +136,7 @@ def prepare(job, source, out):
         raise ValueError("此任务使用现场人工确认试提，请保持 manual")
     motion, profile = cfg.motion, job.profile
     if max(profile.observation_mm_s, profile.approach_mm_s, profile.trial_mm_s, profile.lift_mm_s,
-           profile.coarse_mm_s, profile.fine_mm_s, profile.transfer_mm_s) > motion.speed_mm_s:
+           profile.coarse_mm_s, profile.fine_mm_s, profile.transfer_mm_s, profile.retreat_mm_s or 0.) > motion.speed_mm_s:
         raise ValueError("任务阶段速度超过现场配置的平移速度上限")
     if max(profile.approach_mm_s, profile.trial_mm_s) > motion.approach_speed_mm_s:
         raise ValueError("下降或试提速度超过现场配置上限")
@@ -245,8 +246,13 @@ def check_controller(cfg, out, *, recover_ready=False, recover_stop=False):
                     report.update(controller_snapshot(arm))
                     if report["state"] == 4:
                         restore_standby(arm, report, expected_state=4)
+                arm._idle(ready=True)
                 arm.read_settled_pose()
+                report["controller_ready"] = True
+                report["setup"] = arm.read_controller_setup()
+                arm._check_configured_setup()
             except ArmError as error:
+                report.setdefault("controller_ready", False)
                 report.update(ready=False, error_code=error.code, error=str(error))
             else:
                 report["ready"] = True
@@ -255,7 +261,10 @@ def check_controller(cfg, out, *, recover_ready=False, recover_stop=False):
     (out / "controller_status.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False), flush=True)
-    if not report["ready"] and report["state"] in (4, 5):
+    if not report["ready"] and report["state"] == 5 and not recover_ready:
+        print("状态 5 MODE_CHANGED。请核实配置变更、机械臂静止、夹爪空载且现场安全。"
+              "可在 hardware/id1_pick_place 目录执行 ./run-id1 ready，随后 ./run-id1 status 复核。", flush=True)
+    elif not report["ready"] and report["state"] in (4, 5):
         print("请在 xArm Studio 核对当前控制器并恢复 Ready（状态反馈 2），再运行 ./run-id1 status。", flush=True)
     return report["ready"]
 
@@ -268,6 +277,10 @@ def log_directory(command):
 
 
 def plan_michelson(*options, problem=MICHELSON_PROBLEM):
+    from bench_profiles import export
+    packaged = export(problem, options)
+    if packaged is not None:
+        return packaged
     repo = ROOT.parents[1]
     sim_python = os.environ.get("ROBOT_ARM_SIM_PYTHON") or str(repo / ".venv/bin/python")
     planner = [sim_python, "-m", "scripts.plan_michelson_hardware", "--problem", str(problem.resolve()), *options]
@@ -307,7 +320,21 @@ def mark_michelson(image_path, problem):
     return 0
 
 
-def capture_initial_positions(jobs, *, out=None):
+def isolated_snapshot(problem_path, out=None):
+    """Keep the Hik USB event thread out of the long-running controller process."""
+    if out is None:
+        out = ROOT / 'logs' / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-snapshot")
+    if out.exists():
+        raise ValueError('海康采图必须使用新目录')
+    child = subprocess.run([sys.executable, '-B', str(Path(__file__).resolve()), 'locate',
+                            '--problem', str(problem_path), '--snapshot-dir', str(out)], timeout=45)
+    if child.returncode:
+        raise RuntimeError(f'海康采图进程异常结束，退出码 {child.returncode}')
+    path = out / 'overhead.json'
+    return {int(k): dict(v, initial_snapshot=str(path)) for k, v in json.loads(path.read_text()).items()}
+
+
+def capture_initial_positions(jobs, *, problem=None, out=None):
     first = jobs[0].overhead
     if any((job.overhead.camera_index, job.overhead.exposures_us, job.overhead.base_mounting_height_mm)
            != (first.camera_index, first.exposures_us, first.base_mounting_height_mm) for job in jobs):
@@ -318,12 +345,25 @@ def capture_initial_positions(jobs, *, out=None):
     locators = tuple(OverheadMarker(calibration, job.marker_dictionary or default_dictionary,
                                    job.marker_id, job.overhead.marker_plane_z_mm)
                      for job in jobs)
+    screen = problem.get("fixed_screen") if problem else None
+    spare = problem.get("spare_marker") if problem else None
+    fixed_markers = [spec for spec in (screen, spare) if spec is not None]
+    locators += tuple(OverheadMarker(calibration, jobs[0].marker_dictionary or default_dictionary,
+                                    spec["marker_id"], spec["base_z_mm"]) for spec in fixed_markers)
     if out is None:
         out = log_directory("snapshot")
     else:
         out.mkdir(parents=True, mode=0o700)
         print(f"本次记录：{out}", flush=True)
     observations = locate_many(locators, first.camera_index, first.exposures_us, out)
+    for spec in fixed_markers:
+        marker_id = spec["marker_id"]
+        if marker_id not in observations:
+            raise ValueError(f"顶部海康未识别到 ID {marker_id:02d}")
+    if screen is not None:
+        marker_id = screen["marker_id"]
+        check_scene({"workflow": problem["workflow"], "assembly_order": [marker_id]},
+                    {str(marker_id): screen}, observations)
     for observed in observations.values():
         observed["initial_snapshot"] = str(out / "overhead.json")
     return observations
@@ -355,7 +395,8 @@ def validate_route(cfg, tool, route):
             raise ValueError(f"Isaac {name} 与实机净空高度或工具方向不一致")
 
 
-def preplan_batch(jobs, observations, *, recover_ready=False, speed_scale=1., routes=None, tool=None):
+def preplan_batch(jobs, observations, *, recover_ready=False, speed_scale=1., routes=None, tool=None,
+                  measured=False, m02_scene=None):
     out = log_directory('batch-plan')
     configs = []
     for job in jobs:
@@ -374,12 +415,27 @@ def preplan_batch(jobs, observations, *, recover_ready=False, speed_scale=1., ro
             arm = XArm.connect(cfg)
             try:
                 arm.supervised = True
+                arm.chain_canceled = canceled
+                # Remote static lookups use the initial joints, not the virtual
+                # chain. Keep seeded IK/FK, firmware and all live TCP checks.
+                arm.diagnose_remote_tcp = not measured
+                def record_preview(event):
+                    if event.get('event') in ('controller_preview_failed', 'controller_preview_checked', 'ik_branch_change'):
+                        with (out / 'controller-preview.jsonl').open('a', encoding='utf-8') as log:
+                            log.write(json.dumps(event, allow_nan=False) + '\n')
+                arm.emit = record_preview
+                arm._idle(ready=True)
+                arm._check_configured_setup()
                 start, _ = arm.read_settled_pose()
                 gripper = arm.gripper_status()
                 if gripper['state'] != 'stopped' or gripper['fault']:
                     raise ArmError('GRIPPER_NOT_RELEASED', f"state={gripper['state']}, fault={gripper['fault']}")
-                report, selections = check_batch_routes(arm, start, configs, observations, canceled,
-                                                        speed_scale=speed_scale, routes=routes)
+                if m02_scene is not None:
+                    report, selections = plan_m02_orders(arm, start, configs, observations, canceled,
+                                                          speed_scale, *m02_scene)
+                else:
+                    report, selections = check_batch_routes(arm, start, configs, observations, canceled,
+                                                            speed_scale=speed_scale, routes=routes)
             finally:
                 arm.disconnect()
     except ArmError as error:
@@ -387,11 +443,64 @@ def preplan_batch(jobs, observations, *, recover_ready=False, speed_scale=1., ro
                                                    'error': str(error)}, ensure_ascii=False) + '\n', encoding='utf-8')
         raise
     (out / 'plan.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    warnings = sum(row["static_tcp_limits"] for row in report["segments"])
+    if warnings:
+        print(f"后续路径有 {warnings} 个采样从初始姿态静态查询报限位。实机逐段重检，限位即停。", flush=True)
     print(f'整轮路线已通过控制器预检。{out / "plan.json"}', flush=True)
     return selections
 
 
-def check_batch_routes(arm, start, configs, observations, canceled, *, speed_scale=1., routes=None):
+def plan_m02_orders(arm, start, configs, observations, canceled, speed_scale, problem, scene):
+    by_id = {cfg.vision.marker_id: cfg for cfg in configs}
+    candidates = ranked_orders(problem, scene, start, pending=list(by_id))
+    rejected = []
+    for distance, order in candidates:
+        if canceled():
+            raise ArmError('JOB_CANCELED')
+        print(f'预检顺序 {" → ".join(f"{i:02d}" for i in order)}，估计空爪平移 {distance:.0f} mm，含 −Y 返回。', flush=True)
+        try:
+            report, selections = check_batch_routes(
+                arm, start, [by_id[i] for i in order], observations, canceled,
+                speed_scale=speed_scale, park=True)
+        except ArmError as error:
+            if error.code != 'BATCH_NO_VALID_ROUTE':
+                raise
+            rejected.append(dict(order=order, reason=str(error)))
+            print(f'该顺序路径不通，{error}', flush=True)
+            continue
+        if list(selections) != list(order):
+            raise ValueError('预检输出与候选顺序不符')
+        report.update(assembly_order=order, feasible_table_orders=len(candidates),
+                      estimated_empty_xy_mm=distance, rejected_orders=rejected)
+        return report, selections
+    raise ArmError('BATCH_NO_VALID_ROUTE', f"全部 {len(candidates)} 种顺序未通过，{rejected[-1]['reason']}")
+
+
+def preview_candidate(arm, steps, rejected):
+    """Skip only identical rejected IK prefixes within this order search.
+
+    No successes or firmware responses are reused. Each viable route still
+    goes through the full preview, including measured-start checks.
+    """
+    keys = tuple((label, pose.tobytes(), speed, acc) for label, pose, speed, acc in steps)
+    for length, entries in rejected.items():
+        previous = entries.get(keys[:length])
+        if previous is not None:
+            error = ArmError('CONTROLLER_PREVIEW_REJECTED', previous)
+            error.step_index = length-1
+            raise error
+    try:
+        return arm.preview_cartesian_chain(steps)
+    except ArmError as error:
+        if (error.code == 'CONTROLLER_PREVIEW_REJECTED'
+                and getattr(error.__cause__, 'code', None) in {'JOINT_LIMIT', 'IK_BRANCH_CHANGE'}
+                and not hasattr(error, 'check_result')):
+            length = error.step_index+1
+            rejected.setdefault(length, {})[keys[:length]] = str(error)
+        raise
+
+
+def check_batch_routes(arm, start, configs, observations, canceled, *, speed_scale=1., routes=None, park=False):
     flows = [PickPlace(cfg, arm, None, lambda _: None, canceled,
                       planned_route=routes[cfg.vision.marker_id] if routes is not None else None)
              for cfg in configs]
@@ -399,6 +508,7 @@ def check_batch_routes(arm, start, configs, observations, canceled, *, speed_sca
     rate_indices = dict.fromkeys(observations, 0)
     rate_scales = [1., *(rate / speed_scale for rate in (2., 1.) if rate < speed_scale)]
     checked_first_paths = set()
+    rejected_prefixes = {}
     last_error = None
     while not canceled():
         pose = start
@@ -407,7 +517,7 @@ def check_batch_routes(arm, start, configs, observations, canceled, *, speed_sca
             marker_id = flow.config.vision.marker_id
             info = observations[marker_id]
             xyz = np.asarray([*info['xy_mm'], info['base_z_mm']]) / 1000.
-            options = list(flow._observation_paths(pose, xyz[:2]))
+            options, styles = zip(*flow._observation_options(pose, xyz[:2]))
             grasp_options = 2 if flow.config.grasp.symmetric_180 else 1
             path_index, flip = divmod(choices[marker_id], grasp_options)
             # Only the first cycle starts from the measured controller state.
@@ -417,9 +527,14 @@ def check_batch_routes(arm, start, configs, observations, canceled, *, speed_sca
                     if canceled():
                         raise ArmError('JOB_CANCELED')
                     try:
-                        for pickup, waypoints in flow._observation_checks(
-                            options[path_index], xyz[:2], check_pickup=flow._needs_coarse_pickup_check()
-                        ):
+                        path = options[path_index]
+                        # The full observation and pregrasp follow in the batch
+                        # chain. Only the first leg starts at these actual joints.
+                        chained = (arm.supervised and arm.chain_canceled is not None and
+                                   not arm.diagnose_remote_tcp and len(path) > 2)
+                        checks = ([(False, path[:2])] if chained else flow._observation_checks(
+                            path, xyz[:2], check_pickup=flow._needs_coarse_pickup_check()))
+                        for pickup, waypoints in checks:
                             arm.check_path(waypoints)
                     except ArmError as error:
                         if error.code not in {'TCP_LIMIT', 'JOINT_LIMIT'} and not flow._observation_ik_rejected(error):
@@ -439,35 +554,112 @@ def check_batch_routes(arm, start, configs, observations, canceled, *, speed_sca
             rate_scale = rate_scales[rate_indices[marker_id]]
             cycle = [(label, tcp, speed if label == 'release_height' else speed * rate_scale, acc)
                      for label, tcp, speed, acc in cycle]
+            cycle = bound_pick_steps(pose, cycle, flow.config.motion)
             owners.extend([marker_id] * len(cycle))
             steps.extend((f'ID {marker_id:02d} {label}', tcp, speed, acc) for label, tcp, speed, acc in cycle)
             rows.append({'marker_id': marker_id, 'source_xyz_mm': (xyz * 1000.).tolist(),
                          'source_yaw_deg': info['yaw_deg'], 'route_choice': choices[marker_id],
+                         'observation_style': styles[path_index],
                          'grasp_flipped': flipped, 'speed_scale': speed_scale * rate_scale,
                          'steps': [{'stage': label, 'tcp_m': tcp.tolist(), 'speed_mm_s': 1000. * speed}
                                    for label, tcp, speed, _ in cycle]})
             selections[marker_id] = (yaw, flipped, rate_scale)
+            if park:
+                selections[marker_id] += (styles[path_index],)
             pose = cycle[-1][1]
+        if park:
+            parking = [(name, tcp, speed * rate_scale, acc)
+                       for name, tcp, speed, acc in flows[-1].park_steps(pose)]
+            steps.extend(parking)
+            owners.extend([None] * len(parking))
         try:
-            arm.preview_cartesian_chain(steps)
+            diagnostics = preview_candidate(arm, steps, rejected_prefixes)
         except ArmError as error:
             if error.code != 'CONTROLLER_PREVIEW_REJECTED':
                 raise
             last_error = error
             arm._idle(ready=True)
             marker_id = owners[error.step_index]
+            if marker_id is None:
+                raise ArmError('BATCH_NO_VALID_ROUTE', f'−Y 返回路径未通过，{error}') from error
             if getattr(error, 'check_result', None) == 24 and rate_indices[marker_id] < len(rate_scales) - 1:
                 rate_indices[marker_id] += 1
                 rate = speed_scale * rate_scales[rate_indices[marker_id]]
-                print(f'ID {marker_id:02d} 该段速度超限，按 {rate:g} 倍档重新预检。', flush=True)
+                print(f'{error}，ID {marker_id:02d} 按 {rate:g} 倍档重新预检。', flush=True)
             else:
                 choices[marker_id] += 1
         else:
             if canceled():
                 break
-            return {'status': 'checked', 'scope': 'nominal Hik poses, xArm controller preview', 'initial_tcp_m': start.tolist(),
-                    'initial_snapshot': next(iter(observations.values())).get('initial_snapshot'), 'parts': rows}, selections
+            report = {'status': 'checked', 'scope': 'nominal Hik poses, xArm controller preview',
+                      'segments': diagnostics, 'initial_tcp_m': start.tolist(), 'parts': rows,
+                      'initial_snapshot': next(iter(observations.values())).get('initial_snapshot')}
+            if park:
+                report['park'] = [dict(tcp_m=tcp.tolist(), speed_mm_s=speed * 1000.)
+                                  for _, tcp, speed, _ in parking]
+            return report, selections
     raise ArmError('JOB_CANCELED')
+
+
+def check_debug_scene(problem, reference, observations):
+    """Keep the overhead scene gate when no simulation routes are supplied."""
+    expected = set(problem["assembly_order"])
+    expected.update(problem[k]["marker_id"] for k in ("fixed_screen", "spare_marker") if k in problem)
+    if set(observations) != expected or set(reference) != {str(k) for k in expected}:
+        raise ValueError("复拍清单与现场基准不一致")
+    exposures = sorted(problem["overhead"]["exposures_us"])
+    if not exposures:
+        raise ValueError("缺少曝光配置")
+    for marker_id, row in observations.items():
+        if sorted(frame["exposure_us"] for frame in row["frames"]) != exposures:
+            raise ValueError(f"ID {marker_id:02d} 未取得全部曝光帧")
+    return check_scene(problem, reference, observations)
+
+
+def measured_pickups(baseline, observations, pending):
+    """Pin only pending XY/yaw to this scan. Retain known marker IDs and heights."""
+    result = dict(baseline)
+    for marker_id in pending:
+        key = str(marker_id)
+        if key not in baseline or marker_id not in observations:
+            raise ValueError(f'缺少 ID {marker_id:02d} 的取料基准或观测')
+        row = observations[marker_id]
+        result[key] = dict(baseline[key], xy_mm=list(row['xy_mm']), yaw_deg=row['yaw_deg'],
+                           frames=row['frames'])
+    return result
+
+
+def resume_scene(problem, baseline, completed):
+    """Never use a success log alone as evidence that a part is at its target."""
+    order = problem["assembly_order"]
+    if completed is None:
+        return order, baseline
+    if completed not in order[:-1]:
+        raise ValueError("续跑必须指定已完成的最后一件，且仍有剩余工件")
+    split = order.index(completed) + 1
+    return order[split:], target_reference(problem, baseline, order[:split])
+
+
+def target_reference(problem, baseline, completed):
+    expected = dict(baseline)
+    for marker_id in completed:
+        key = str(marker_id)
+        target = problem["markers"][key]["target"]
+        expected[key] = dict(baseline[key], xy_mm=[target["x_mm"], target["y_mm"]],
+                             yaw_deg=target["yaw_deg"])
+    return expected
+
+
+def confirm_debug_start(*, automatic=False):
+    # The first hardware initialization opens G2 before the first TCP move.
+    if not sys.stdin.isatty():
+        raise ArmError("MOTION_UNAUTHORIZED", "实机调试需要现场交互终端")
+    action = ("复拍后将自动抓放本轮剩余工件，包括自动试提、搬运和松爪。请全程现场监督。"
+              if automatic else "复拍并初始化夹爪，后续按提示逐段确认。")
+    print("预检已通过。未运行物理仿真。确认夹爪空载、激光关闭、人员退出、线缆及全程净空，"
+          "并确认可随时急停。输入 START 后" + action, flush=True)
+    if sys.stdin.readline().strip() != "START":
+        raise ArmError("MOTION_UNAUTHORIZED", "未确认现场条件")
 
 
 def run_michelson(args):
@@ -476,13 +668,16 @@ def run_michelson(args):
     parts = args.part or problem['assembly_order']
     if not parts or any(type(part) is not int for part in parts):
         raise ValueError('assembly_order 必须是非空的整数 ID 列表')
-    print("Michelson 任务顺序 " + " → ".join(f"{part:02d}" for part in parts), flush=True)
+    adaptive = getattr(args, "adaptive_m02", False)
+    print("Michelson 任务清单 " + " → ".join(f"{part:02d}" for part in parts), flush=True)
 
     with TemporaryDirectory(prefix="michelson-jobs-") as temporary:
         tasks = Path(temporary) / "jobs"
         options = ["--write-tasks", str(tasks), "--speed-scale", str(args.speed_scale)]
         if args.smooth:
             options.append("--smooth")
+        if args.transit_only:
+            options.append("--transit-only")
         for part in args.part or ():
             options.extend(["--part", str(part)])
         plan_michelson(*options, problem=args.problem)
@@ -499,7 +694,10 @@ def run_michelson(args):
         snapshot_options = {"out": args.snapshot_dir} if getattr(args, "snapshot_dir", None) else {}
         handoff = getattr(args, "simulation_handoff", None)
         initial, routes = verified_routes(handoff, args.problem) if handoff is not None else (None, None)
-        observations = capture_initial_positions(selected, **snapshot_options)
+        if "fixed_screen" in problem or "spare_marker" in problem:
+            snapshot_options["problem"] = problem
+        observations = (isolated_snapshot(args.problem, args.snapshot_dir) if args.measured_pickups
+                        else capture_initial_positions(selected, **snapshot_options))
         for job in selected:
             if job.marker_id in observations:
                 print_observation(job, observations[job.marker_id])
@@ -509,36 +707,105 @@ def run_michelson(args):
         if args.command == "locate":
             return 0
         route_options = {}
+        reference = getattr(args, "scene_reference", None)
+        if reference is not None:
+            baseline = json.loads(reference.read_text(encoding="utf-8"))
+            pending, baseline = resume_scene(problem, baseline, args.resume_after)
+            if args.measured_pickups:
+                # M02's spare may move between batches. Pin it to this scan
+                # without adding it to the jobs or changing its calibrated height.
+                measured_ids = [*pending, 5] if adaptive else pending
+                baseline = measured_pickups(baseline, observations, measured_ids)
+                route_options['measured'] = True
+                if adaptive:
+                    print(f"备用 ID05 本轮占位 XY {np.round(observations[5]['xy_mm'], 2).tolist()} mm，"
+                          "保留原位，ID02 按固定基准核对。", flush=True)
+                    route_options['m02_scene'] = (problem, observations)
+            difference = check_debug_scene(problem, baseline, observations)
+            if args.measured_pickups:
+                write_json(Path(observations[parts[0]]["initial_snapshot"]).with_name("pickup-reference.json"), baseline)
+            write_json(Path(observations[parts[0]]["initial_snapshot"]).with_name("scene-match.json"), difference)
         if routes is not None:
             difference = check_scene(problem, initial, observations)
             write_json(Path(next(iter(observations.values()))["initial_snapshot"]).with_name("scene-match.json"),
                        difference)
             route_options.update(routes=routes, tool=problem["simulation_tool"])
-        planned_poses = (preplan_batch(selected, observations, recover_ready=args.recover_ready,
+        # Keep completed markers in both scene checks, never in the motion jobs.
+        if reference is not None:
+            parts = pending
+            print("本轮待搬运 " + " → ".join(f"{part:02d}" for part in parts), flush=True)
+        dispatch = [(spec.marker_id, job, spec) for job, spec in zip(jobs, selected)
+                    if spec.marker_id in parts]
+        if [item[0] for item in dispatch] != parts:
+            raise ValueError("取放任务与预检清单不匹配")
+        pickup_observations = {part: observations[part] for part in parts}
+        if adaptive:
+            for note in pickup_reach_warnings(pickup_observations):
+                print(note, flush=True)
+        planned_poses = (preplan_batch([item[2] for item in dispatch], pickup_observations, recover_ready=args.recover_ready,
                                       speed_scale=args.speed_scale, **route_options)
-                        if args.continuous or args.command == "plan" else {})
+                        if args.continuous or args.step_by_step or args.batch_auto or args.command == "plan" else {})
+        if adaptive:
+            parts = list(planned_poses)
+            validate_order(problem, observations, parts, pending=pending)
+            if (problem.get('workflow', {}).get('prefer_22_before_01')
+                    and 1 in parts and 22 in parts and parts.index(1) < parts.index(22)):
+                print('本次需要先放 ID01，现场确认其线缆不会经过 ID22 落点后再启动。', flush=True)
+            by_id = {row[0]: row for row in dispatch}
+            dispatch = [by_id[i] for i in parts]
+            print("本轮预检通过 " + " → ".join(f"ID{i:02d}" for i in parts)
+                  + " → 空爪返回基座 −Y 待机位 → 海康复拍", flush=True)
         if args.command == "plan":
             return 0
 
-        for part, job in zip(parts, jobs):
+        if reference is not None:
+            if set(planned_poses) != set(parts):
+                raise ValueError("预检未覆盖全部待搬运工件")
+            confirm_debug_start(automatic=args.batch_auto)
+            fresh = (isolated_snapshot(args.problem) if args.measured_pickups
+                     else capture_initial_positions(selected, problem=problem))
+            check_debug_scene(problem, baseline, fresh)
+            delta = check_debug_scene(problem, {str(k): v for k, v in observations.items()}, fresh)
+            write_json(Path(fresh[parts[0]]["initial_snapshot"]).with_name("scene-match.json"), delta)
+            if adaptive:
+                validate_order(problem, fresh, parts, pending=pending)
+            observations = fresh
+
+        for part, job, _ in dispatch:
             print(f"Michelson ID {part:02d}", flush=True)
             command = ["run", *job]
-            if not args.continuous:
+            if not (args.continuous or args.batch_auto):
                 command.append("--step-by-step")
             if args.preview:
                 command.append("--preview")
             if args.recover_ready:
                 command.append("--recover-ready")
             options = {"planned_route": routes[part]} if routes is not None else {}
+            if args.batch_auto:
+                options["batch_auto_once"] = True
+                if adaptive and part == parts[-1]:
+                    options["park_after"] = True
             code = main(command, initial_observation=observations[part], planned_pickup=planned_poses.get(part),
                         **options)
             if code:
-                print(f"ID {part:02d} 任务中止", flush=True)
+                print(f"ID {part:02d} 任务中止，请先核对现场和放置状态。", flush=True)
                 return code
+        if adaptive:
+            print("本轮动作和 −Y 返回已完成，正在复拍。", flush=True)
+            try:
+                final = isolated_snapshot(args.problem)
+                expected = target_reference(problem, baseline, parts)
+                delta = check_debug_scene(problem, expected, final)
+                output = Path(final[parts[0]]['initial_snapshot']).with_name('target-match.json')
+                write_json(output, delta)
+                print(f'六标复核通过，位置与角度偏差见 {output}', flush=True)
+            except (KeyError, OSError, ValueError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
+                print(f'已完成抓放和返回，末次复拍未通过，请核对现场，勿直接重跑。{error}', flush=True)
+                return 3
     return 0
 
 
-def main(argv=None, *, initial_observation=None, planned_pickup=None, planned_route=None):
+def main(argv=None, *, initial_observation=None, planned_pickup=None, planned_route=None, batch_auto_once=False, park_after=False):
     parser = argparse.ArgumentParser(description="海康粗定位、D435 精定位和 xArm 监督抓放")
     parser.add_argument("command", choices=("check", "status", "ready", "locate", "layout", "plan", "crosscheck", "run", "view-hik", "view-d435"),
                         help="layout 标注海康桌面目标，crosscheck 只读比较两台相机")
@@ -550,14 +817,20 @@ def main(argv=None, *, initial_observation=None, planned_pickup=None, planned_ro
                         help="仅在现场确认安全后用于 run，允许满足条件时从状态 5 恢复 Ready 一次")
     confirmation = parser.add_mutually_exclusive_group()
     confirmation.add_argument("--step-by-step", action="store_true", help="在 run 中使用逐段人工确认")
+    confirmation.add_argument("--batch-auto", action="store_true", help="仅限有场景基准的监督整批任务，一次确认后自动试提和抓放")
+    parser.add_argument("--resume-after", type=int, help="核对已完成的工件在目标位，仅取放剩余工件")
+    parser.add_argument("--measured-pickups", action="store_true", help="本轮实测待抓工件的 XY 和朝向，保留固定件和已完成件约束")
     confirmation.add_argument("--continuous", action="store_true", help="连续摆放，每件只在抓取前确认一次")
     parser.add_argument("--preview", action="store_true", help="在 run 中发布两路相机预览")
+    parser.add_argument("--transit-only", action="store_true", help="倍率仅作用于观察、搬运和空爪撤离")
     parser.add_argument("--speed-scale", type=float, help="Michelson 运动速度倍率（1 到 3，默认 1）")
     parser.add_argument("--smooth", action="store_true", help="Michelson 在观察和搬运净空段同步平移转向，并加快下降上段")
     parser.add_argument("--image", type=Path, help="layout 使用已有的完整海康图像")
     parser.add_argument("--problem", type=Path, help="使用指定的 Michelson problem JSON")
     parser.add_argument("--snapshot-dir", type=Path, help="将本轮海康初扫存到指定新目录")
     parser.add_argument("--simulation-handoff", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--adaptive-m02", action="store_true", help="按本轮六标位置自动排序并在完成后返回 −Y")
+    parser.add_argument("--scene-reference", type=Path, help="用现场基准做整批复拍核对，保留控制器预检")
     args = parser.parse_args(argv)
     if args.problem is not None and (args.task is not None or args.command not in {'check', 'locate', 'plan', 'run', 'layout'}):
         parser.error('--problem 仅用于 Michelson check、locate、plan、run 或 layout')
@@ -568,14 +841,33 @@ def main(argv=None, *, initial_observation=None, planned_pickup=None, planned_ro
         parser.error("--step-by-step 仅用于 run")
     if args.continuous and (args.command != "run" or args.task is not None):
         parser.error("--continuous 仅用于 Michelson run")
-    if args.snapshot_dir is not None and (args.task is not None or args.command not in ("locate", "run")):
-        parser.error("--snapshot-dir 仅用于 Michelson locate 或 run")
-    if args.simulation_handoff is not None and (not args.continuous or not args.smooth or args.part is not None):
-        parser.error("--simulation-handoff 需要完整的 --continuous --smooth 任务")
+    if args.snapshot_dir is not None and (args.task is not None or args.command not in ("locate", "plan", "run")):
+        parser.error("--snapshot-dir 仅用于 Michelson locate、plan 或 run")
+    if args.batch_auto and (args.command != "run" or args.scene_reference is None):
+        parser.error("--batch-auto 需要 run 和 --scene-reference")
+    if args.resume_after is not None and args.scene_reference is None:
+        parser.error("--resume-after 必须核对场景基准")
+    if args.adaptive_m02 and (not args.measured_pickups or args.resume_after not in (None, 21)
+                              or not args.smooth or (args.command != 'plan' and not args.batch_auto)):
+        parser.error('--adaptive-m02 需要实测六标的 --smooth plan 或 run --batch-auto，续跑仅支持已放好 ID21')
+    if args.measured_pickups and args.scene_reference is None:
+        parser.error("--measured-pickups 必须核对固定件和本轮场景")
+    if args.scene_reference is not None and (
+        args.task is not None or args.part is not None or args.simulation_handoff is not None
+        or args.recover_ready or (args.command != "plan" and not (args.command == "run" and (args.step_by_step or args.batch_auto)))
+    ):
+        parser.error("--scene-reference 仅用于整批 plan 或现场启动的整批 run，不能自动恢复或混用仿真路点")
+    if args.simulation_handoff is not None and (
+        args.task is not None or args.part is not None or not args.smooth
+        or (args.command != "plan" and (args.command != "run" or not (args.continuous or args.step_by_step)))
+    ):
+        parser.error("--simulation-handoff 需要整批 --smooth plan，或带现场确认的整批 --smooth run")
     if args.preview and args.command != "run":
         parser.error("--preview 仅用于 run")
     if args.image is not None and args.command != "layout":
         parser.error("--image 仅用于 layout")
+    if args.transit_only and (args.speed_scale is None or args.simulation_handoff is not None):
+        parser.error("--transit-only 需指定 --speed-scale，不能与仿真交接混用")
     if args.speed_scale is not None and (args.task is not None or args.command not in ("check", "plan", "run")
                                          or not 1. <= args.speed_scale <= 3.):
         parser.error("--speed-scale 仅用于 Michelson check、plan 或 run，范围 1 到 3")
@@ -610,7 +902,7 @@ def main(argv=None, *, initial_observation=None, planned_pickup=None, planned_ro
         task_source = args.task.resolve()
         job = Job.model_validate(yaml.safe_load(task_source.read_text(encoding="utf-8")))
         if planned_pickup is not None:
-            yaw, flipped, rate = planned_pickup
+            yaw, flipped, rate, *styles = planned_pickup
             job = apply_validated_rate(job, rate)
         if any(exposure <= 0 for exposure in job.overhead.exposures_us):
             raise ValueError("海康曝光必须为正数")
@@ -629,7 +921,7 @@ def main(argv=None, *, initial_observation=None, planned_pickup=None, planned_ro
             if job.combine_transfer_motion:
                 print("搬运路径：试提并抬至搬运高度后，同步平移和转向。", flush=True)
             if job.clearance_transit_mm_s is not None:
-                print(f"下降上段：{job.clearance_transit_mm_s:g} mm/s；末段净空：{cfg.motion.pregrasp_clearance_mm:g} mm。", flush=True)
+                print(f"取料上段 {cfg.motion.grasp_clearance_m_s * 1000:g} mm/s，放置上段 {job.clearance_transit_mm_s:g} mm/s，末段净空 {cfg.motion.pregrasp_clearance_mm:g} mm。", flush=True)
             return 0
         if args.command == "run":
             if not (cfg.safety.arm_motion_enabled and cfg.safety.gripper_motion_enabled):
@@ -654,21 +946,31 @@ def main(argv=None, *, initial_observation=None, planned_pickup=None, planned_ro
         engine_args = ["pick-place", "--hardware", str(hardware_path), "--task", str(task_path),
                        "--calibration", str(CALIBRATION), "--logs", str(out / "arm"),
                        "--profile", "conservative", "--supervised", "--authorize-arm", "--authorize-gripper"]
-        if not args.step_by_step:
+        if batch_auto_once:
+            if planned_pickup is None or initial_observation is None or args.step_by_step:
+                raise ValueError("自动执行缺少已预检的取料信息")
+            engine_args.append("--auto-once")
+            if park_after:
+                engine_args.append("--park-negative-y")
+        elif not args.step_by_step:
             engine_args.append("--confirm-grasp-only")
         if planned_pickup is not None:
             engine_args.extend((f"--planned-observation-yaw={yaw}", f"--planned-grasp-flip={int(flipped)}"))
+            if styles:
+                engine_args.append(f"--planned-observation-style={styles[0]}")
         if planned_route is not None:
             engine_args.append(f"--planned-route={json.dumps(planned_route)}")
         if args.preview:
-            from arm.preview import publish
+            from arm.preview import isolated_hik_preview, publish
             directory = out / "preview"
             engine_args.extend(["--preview-dir", str(directory)])
-            with publish(directory, "hik", hik_preview_source(job.overhead.camera_index, job.overhead.exposures_us[0]),
-                         interval=.2):
+            camera = job.overhead.camera_index, job.overhead.exposures_us[0]
+            publisher = (isolated_hik_preview(directory, *camera) if batch_auto_once else
+                         publish(directory, "hik", hik_preview_source(*camera), interval=.2))
+            with publisher:
                 return run_arm(engine_args)
         return run_arm(engine_args)
-    except (ImportError, KeyError, OSError, TypeError, ValueError, RuntimeError) as error:
+    except (ImportError, KeyError, OSError, TypeError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"任务停止：{error}", flush=True)
         return 1
 

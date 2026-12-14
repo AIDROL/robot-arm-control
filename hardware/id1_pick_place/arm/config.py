@@ -276,6 +276,11 @@ class PregraspProfile(Settings):
     approach_mm_s: float = Field(5, gt=0, le=30)
     trial_mm_s: float = Field(5, gt=0, le=30)
     lift_mm_s: float = Field(5, gt=0, le=150)
+    retreat_mm_s: float | None = Field(None, gt=0, le=150)
+    grasp_clearance_mm_s: float | None = Field(None, gt=0, le=150)
+    grasp_entry_mm_s: float | None = Field(None, gt=0, le=150)
+    lift_entry_mm_s: float | None = Field(None, gt=0, le=150)
+    split_long_moves: bool = False
     approach_acceleration_mm_s2: float = Field(20, gt=0, le=100)
     lift_acceleration_mm_s2: float = Field(20, gt=0, le=150)
     coarse_mm_s: float = Field(gt=0, le=100)
@@ -368,6 +373,13 @@ class Motion(Settings):
     transfer_height_m = property(lambda self: meters(self.transfer_tcp_z_mm))
     pregrasp_clearance_m = property(lambda self: meters(self.pregrasp_clearance_mm))
     clearance_transit_m_s = property(lambda self: meters(self.clearance_transit_mm_s))
+
+    @property
+    def grasp_clearance_m_s(self):
+        speed = self.clearance_transit_mm_s
+        cap = getattr(self.pregrasp_profiles, self.pregrasp_profile).grasp_clearance_mm_s
+        return meters(min(speed, cap) if speed is not None and cap is not None else speed)
+
     retreat_clearance_m = property(lambda self: meters(self.retreat_clearance_mm))
     motion_test_delta_m = property(lambda self: meters(self.motion_test_delta_mm))
     tool_envelope_radius_m = property(lambda self: meters(self.tool_envelope_radius_mm))

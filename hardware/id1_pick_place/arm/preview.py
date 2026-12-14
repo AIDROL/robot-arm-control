@@ -3,7 +3,9 @@
 from contextlib import contextmanager
 import json
 from os import environ
-from sys import stderr
+from pathlib import Path
+import subprocess
+from sys import executable, stderr
 from threading import Event, Thread
 from time import monotonic, time
 
@@ -63,6 +65,25 @@ def publish(directory, camera_name, source, *, rgb=False, interval=.125):
         worker.join(timeout=1.)
 
 
+@contextmanager
+def isolated_hik_preview(directory, camera_index, exposure_us):
+    """Keep vendor USB threads outside the arm process. EOF releases the camera."""
+    child = subprocess.Popen(
+        [executable, "-B", "-m", "arm.preview", str(directory), str(camera_index), str(exposure_us)],
+        cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE, start_new_session=True)
+    try:
+        yield
+    finally:
+        child.stdin.close()
+        try:
+            code = child.wait(timeout=3.)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            code = child.wait()
+        if code:
+            print(f"海康预览进程已退出，退出码 {code}。", file=stderr, flush=True)
+
+
 def latest_preview(logs, camera_name):
     """Return the latest run's frame path while it is fresh."""
     current = max(logs.glob("*-run"), default=None)
@@ -117,3 +138,12 @@ def view(logs, camera_name):
         except cv2.error:
             pass
     return 0
+
+
+if __name__ == "__main__":
+    from sys import argv, stdin
+    from overhead_locator import hik_preview_source
+
+    folder, index, exposure = argv[1:]
+    with publish(Path(folder), "hik", hik_preview_source(int(index), float(exposure)), interval=.2):
+        stdin.buffer.read(1)
