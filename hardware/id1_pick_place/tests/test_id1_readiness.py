@@ -81,6 +81,7 @@ def test_prepare_enforces_task_speed_ceiling(tmp_path, ceiling, transfer_speed, 
     (5, False, False, True, None, False), (2, True, False, False, None, False), (2, True, True, False, None, False),
     (2, True, False, True, (0., False, 2. / 3.), False),
     (2, True, False, False, (0., False, 2. / 3.), True),
+    (2, True, False, False, (0., False, 2. / 3., 'current/direct/1', True), True),
     (4, False, False, False, (0., False, 2. / 3.), True),
 ])
 def test_run_checks_settled_controller_before_localization(
@@ -125,6 +126,7 @@ def test_run_checks_settled_controller_before_localization(
     if ready:
         assert ("--confirm-grasp-only" in engine.call_args.args[0]) == (not step_by_step and not auto)
         assert ("--auto-once" in engine.call_args.args[0]) == auto
+        assert ("--planned-short-legs" in engine.call_args.args[0]) == (len(planned_pickup or ()) == 5)
         assert ("--preview-dir" in engine.call_args.args[0]) == preview
         if planned_pickup:
             run_dir = next(tmp_path.glob("logs/*-run"))

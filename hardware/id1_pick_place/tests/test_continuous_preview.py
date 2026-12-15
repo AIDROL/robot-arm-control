@@ -66,6 +66,64 @@ def test_virtual_tcp_warning_and_continuous_refs(chain):
     assert not arm.activated and not arm.sdk.commands
 
 
+@pytest.mark.parametrize('late_jump', [False, True])
+def test_deferred_firmware_segments_still_get_sampled_ik_and_fk(chain, late_jump):
+    arm, steps = chain
+    arm.authorize = arm.gripper_authorize = None
+    arm.diagnose_remote_tcp = False
+    sdk = arm.sdk
+    normal = sdk.get_inverse_kinematics.side_effect
+    if late_jump:
+        def solve(pose, **kw):
+            if pose[2] > sdk.pose[2] + 50.:
+                return 0, [1.] + [0.] * 6
+            return normal(pose, **kw)
+        sdk.get_inverse_kinematics.side_effect = solve
+        with pytest.raises(ArmError, match='IK_BRANCH_CHANGE') as rejected:
+            id1_task.preview_candidate(arm, steps, {}, entry_count=1)
+        assert rejected.value.step_index == 2
+    else:
+        report = id1_task.preview_candidate(arm, steps, {}, entry_count=1)
+        assert [row.get('only_check_type') for row in report] == [1, None, None]
+        assert sdk.get_forward_kinematics.call_args.args[0][0] == pytest.approx(.06)
+    assert sdk.set_position.call_count == 1 and sdk.set_position.call_args.kwargs['only_check_type'] == 1
+    assert not arm.activated and not sdk.commands
+
+
+@pytest.mark.parametrize('fault, expected', [
+    ('cancel', 'JOB_CANCELED'), ('drift', 'CONTROLLER_PREVIEW_POSITION_CHANGED'), ('255', 'SDK_ERROR')
+])
+def test_slow_pregrip_recheck_requires_unchanged_seed_and_never_retries_255(chain, fault, expected):
+    from arm.pick_place import PickPlace
+    arm, steps = chain
+    modes = []
+
+    def check(*pose, **kwargs):
+        modes.append(kwargs['only_check_type'])
+        if len(modes) == 2:
+            arm.pause(6.)
+        if len(modes) == 5:
+            arm.sdk.only_check_result = 255
+            return 1
+        return 0
+
+    def emit(row):
+        if row.get('event') == 'controller_preview_slow_recheck':
+            if fault == 'cancel':
+                arm.chain_canceled = lambda: True
+            if fault == 'drift':
+                arm.sdk.j7 += .01
+
+    arm.sdk.set_position.side_effect = check
+    flow = PickPlace(arm.config, arm, None, emit)
+    with pytest.raises(ArmError, match=expected) as exc:
+        flow._preview_refined_chain(steps, origin=arm.read_tcp_pose(), before_grip=True)
+    assert modes == ([1, 3, 2, 1, 3] if fault == '255' else [1, 3, 2])
+    if fault == '255':
+        assert exc.value.preview_failure['check_result'] == 255
+    assert not arm.activated and not arm.sdk.commands
+
+
 @pytest.mark.parametrize('cause', ['jump', 'fk', 'joints', 'cancel', 'load', 'bad_tcp', 'firmware', 'drift'])
 def test_preview_fails_closed(chain, cause):
     arm, steps = chain

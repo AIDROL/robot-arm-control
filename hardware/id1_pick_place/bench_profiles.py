@@ -10,7 +10,15 @@ PROFILES = BASE / 'config/site/profiles'
 
 def verify(folder):
     manifest = json.loads((folder/'manifest.json').read_text())
-    jobs = {f'{kind}/task-id{k:02d}.json' for k in (1, 4, 21, 22)
+    problem = json.loads((folder/'problem.json').read_text())
+    ids = [1, 4, 21, 22] if 'fixed_screen' in problem else [1, 2, 4, 21, 22]
+    if (sorted(problem['assembly_order']) != ids
+            or set(problem['markers']) != set(map(str, ids))
+            or problem.get('spare_marker', {}).get('marker_id') != 5
+            or ('fixed_screen' in problem and problem['fixed_screen']['marker_id'] != 2)
+            or (2 in ids and problem['markers']['2']['role'] != 'detector')):
+        raise ValueError('控制包工件与基准不符')
+    jobs = {f'{kind}/task-id{k:02d}.json' for k in ids
             for kind in ('locate', 'batch')}
     expected = jobs | {'problem.json', 'layout.json', 'reference.json', 'report.json'}
     if set(manifest) != expected:
@@ -27,7 +35,7 @@ def export(problem, options):
         return None
     if problem.name != 'problem.json':
         raise ValueError('控制包任务文件名不符')
-    verify(folder)
+    manifest = verify(folder)
     if not options:
         return (folder/'report.json').read_text()
     kinds = {('--speed-scale', '1.0'): 'locate',
@@ -37,7 +45,7 @@ def export(problem, options):
         raise ValueError('请使用 run-c02 或 run-m02 的已校验参数')
     target = Path(options[1])
     target.mkdir()
-    for k in (1,4,21,22):
-        name = f'task-id{k:02}.json'
-        shutil.copyfile(folder/kind/name, target/name)
+    for name in manifest:
+        if name.startswith(kind + '/'):
+            shutil.copyfile(folder/name, target/Path(name).name)
     return '已载入离线生成的任务参数，现场位置和路径仍需本轮测量与预检。'

@@ -84,7 +84,6 @@ def build():
         spec['height_above_table_mm'] = round(z+mount,2)
         ref[key] = surveyed_plane(ref[key],camera,z)
     problem['simulation_layout'] = '../C02-layout.json'
-    problem['workflow']['source_cable_crosses_id22'] = True
     return {'C02-problem.json':problem,'reference.json':ref,'measurements.json':records}
 
 

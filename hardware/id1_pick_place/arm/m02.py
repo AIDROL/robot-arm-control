@@ -1,4 +1,4 @@
-"""Geometry for the six-marker M02 bench. Units here are mm except TCP transforms."""
+"""Geometry for the six-marker C02/M02 bench. Units are mm except TCP transforms."""
 from itertools import combinations, permutations
 from math import dist, hypot, isfinite, sqrt
 
@@ -38,16 +38,22 @@ def park_pose():
 
 def _points(problem, observations):
     ids = problem['assembly_order']
-    if (len(ids) != 4 or set(ids) != {21, 1, 22, 4} or problem['fixed_screen']['marker_id'] != 2
+    expected = {1, 4, 21, 22}
+    if 'fixed_screen' not in problem:
+        expected.add(2)
+    elif problem['fixed_screen']['marker_id'] != 2:
+        raise ValueError('固定光屏必须是 ID02')
+    if (len(ids) != len(expected) or set(ids) != expected or any(type(i) is not int for i in ids)
+            or set(problem['markers']) != {str(i) for i in expected}
             or problem['spare_marker']['marker_id'] != 5 or set(observations) != set(RADII_MM)):
-        raise ValueError('M02 需要四件取放任务、固定 ID02 和备用 ID05')
+        raise ValueError('需要六标和备用 ID05。固定光屏时搬运四件，可移动光屏时搬运五件')
     source = {k: row['xy_mm'] for k, row in observations.items()}
     target = {}
     for k in ids:
         goal = problem['markers'][str(k)]['target']
         target[k] = (goal['x_mm'], goal['y_mm'])
     if any(len(xy) != 2 or not all(map(isfinite, xy)) for xy in (*source.values(), *target.values())):
-        raise ValueError('M02 平面坐标无效')
+        raise ValueError('平面坐标无效')
     for i, j in combinations(source, 2):
         if dist(source[i], source[j]) < RADII_MM[i] + RADII_MM[j] + GAP_MM:
             raise ValueError(f'初始 ID{i:02d} 和 ID{j:02d} 底座估算间距不足')
@@ -67,24 +73,35 @@ def _pending_ids(problem, pending):
     ids = problem['assembly_order']
     if pending is None:
         return ids
-    if not pending or len(set(pending)) != len(pending) or not set(pending) <= set(ids):
-        raise ValueError('M02 待搬运清单无效')
+    if (any(type(i) is not int for i in pending) or len(set(pending)) != len(pending)
+            or not set(pending) <= set(ids)):
+        raise ValueError('待搬运清单无效')
     return [i for i in ids if i in pending]
 
 
-def _cable_conflict(problem, order):
-    # On this bench the cable from the placed source has repeatedly
-    # crossed the landing area of the second mirror.
-    return (problem.get('workflow', {}).get('source_cable_crosses_id22', False)
-            and 22 in order and (1 not in order or order.index(1) < order.index(22)))
+def pending_pickups(problem, observations, *, pending=None):
+    """Skip only tags inside both final-scene tolerances. Keep their measured footprints."""
+    source, target = _points(problem, observations)
+    settings = problem['workflow']
+    xy_limit, yaw_limit = settings['scene_match_xy_mm'], settings['scene_match_yaw_deg']
+    if not all(isfinite(limit) and limit > 0 for limit in (xy_limit, yaw_limit)):
+        raise ValueError('场景复拍阈值必须是正数')
+    result = []
+    for i in _pending_ids(problem, pending):
+        yaw = observations[i]['yaw_deg']
+        goal = problem['markers'][str(i)]['target']['yaw_deg']
+        if not isfinite(yaw) or not isfinite(goal):
+            raise ValueError(f'ID{i:02d} 偏航角无效')
+        yaw_error = abs((goal - yaw + 180.) % 360. - 180.)
+        if dist(source[i], target[i]) > xy_limit or yaw_error > yaw_limit:
+            result.append(i)
+    return result
 
 
 def validate_order(problem, observations, order, *, pending=None):
     source, target = _points(problem, observations)
     if sorted(order) != sorted(_pending_ids(problem, pending)):
         raise ValueError('预检顺序与待搬运清单不符')
-    if _cable_conflict(problem, order):
-        raise ValueError('ID01 线缆会经过 ID22 落点，须先放 ID22')
     reason = _blocked(source, target, order)
     if reason:
         raise ValueError(reason)
@@ -92,15 +109,14 @@ def validate_order(problem, observations, order, *, pending=None):
 
 def ranked_orders(problem, observations, start, *, pending=None):
     source, target = _points(problem, observations)
+    ids = _pending_ids(problem, pending)
+    if not ids:
+        return [(0., ())]
     park = park_pose()[:2, 3] * 1000.
     candidates = []
-    cable_blocked = False
-    for order in permutations(_pending_ids(problem, pending)):
+    for order in permutations(ids):
         reason = _blocked(source, target, order)
         if reason:
-            continue
-        if _cable_conflict(problem, order):
-            cable_blocked = True
             continue
         # Loaded XY spans are order-independent. Use empty travel as a
         # ranking heuristic; only the subsequent controller check selects a plan.
@@ -108,15 +124,5 @@ def ranked_orders(problem, observations, start, *, pending=None):
         travel += sum(dist(target[a], source[b]) for a, b in zip(order, order[1:]))
         candidates.append((travel, order))
     if not candidates:
-        if cable_blocked:
-            raise ValueError('ID01 线缆会经过 ID22 落点。请在安全停机后调整初始摆放，'
-                             '让 ID22 能先于 ID01 放置，再重新拍照。')
-        raise ValueError(f'M02 无可用顺序，最后一次冲突为 {reason}，请检查目标区和相互占位')
-    def rank(item):
-        travel, order = item
-        # The source cable can sweep over the ID22 destination after release.
-        # Keep orders clearing an occupied goal available as fallbacks.
-        cable = (problem.get('workflow', {}).get('prefer_22_before_01', False)
-                 and 1 in order and 22 in order and order.index(1) < order.index(22))
-        return cable, travel
-    return sorted(candidates, key=rank)
+        raise ValueError(f'无可用顺序，最后一次冲突为 {reason}，请检查目标区和相互占位')
+    return sorted(candidates, key=lambda item: item[0])

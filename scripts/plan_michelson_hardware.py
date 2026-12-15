@@ -112,6 +112,8 @@ def plan(layout=LAYOUT, site=None, *, swap_mirrors=False):
         roles = set(MARKER_IDS)
         if 'fixed_screen' in site:
             roles.add('laser')
+        elif 'detector' in marker_ids:
+            roles.update(('laser', 'detector'))
         static_ids = [site[k]['marker_id'] for k in ('fixed_screen', 'spare_marker') if k in site]
         ids = list(marker_ids.values()) + static_ids
         if (site.get('marker_dictionary') != 'DICT_4X4_50'
@@ -239,7 +241,19 @@ def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smoot
                 empty_rate = min(40., 20. * speed_scale)
                 profile.update(observation_mm_s=empty_rate, retreat_mm_s=empty_rate,
                                grasp_clearance_mm_s=20., lift_mm_s=20.)
-                profile["split_long_moves"] = True
+                workflow = site.get('workflow', {})
+                split = workflow.get('split_long_moves', True)
+                if type(split) is not bool:
+                    raise ValueError("split_long_moves must be a boolean")
+                profile["split_long_moves"] = split
+                entry = workflow.get('entry_limits_mm_s')
+                if entry is not None and split:
+                    vertical, empty = finite([entry['vertical'], entry['empty']], (2,), 'entry_limits_mm_s')
+                    if min(vertical, empty) <= 0.:
+                        raise ValueError('Entry speeds must be positive')
+                    profile.update(grasp_entry_mm_s=min(vertical, profile['grasp_clearance_mm_s']),
+                                   lift_entry_mm_s=min(vertical, profile['lift_mm_s']),
+                                   empty_entry_mm_s=min(empty, profile['observation_mm_s'], profile['transfer_mm_s']))
             tasks[marker_id].update(combine_observation_motion=True,
                                     combine_transfer_motion=True,
                                     clearance_transit_mm_s=20. if transit_only else profile["transfer_mm_s"])

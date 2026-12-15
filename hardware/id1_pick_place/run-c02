@@ -20,7 +20,7 @@ case "$1" in
 esac
 if [[ $1 == locate ]]; then exec "$tool" locate --problem "$job"; fi
 if [[ $1 != check ]]; then
-  echo '本轮六标重新定位。保持激光关闭，核对三件线缆、夹爪与镜架全程净空。光路验收前需落实光束终止装置。'
+  echo '本轮六标重新定位。保持激光关闭，核对光屏、线缆、夹爪与镜架全程净空。光路验收前需落实光束终止装置。'
   action+=(--measured-pickups --scene-reference "$reference" --adaptive-m02)
   "$tool" status
 fi

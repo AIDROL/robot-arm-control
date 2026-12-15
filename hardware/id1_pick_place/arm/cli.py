@@ -140,6 +140,7 @@ def main(argv=None):
     parser.add_argument("--follow", action="store_true", help="stream read-pose until interrupted")
     parser.add_argument("--planned-observation-yaw", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--planned-observation-style", help=argparse.SUPPRESS)
+    parser.add_argument("--planned-short-legs", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--planned-grasp-flip", type=int, choices=(0, 1), help=argparse.SUPPRESS)
     parser.add_argument("--park-negative-y", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--planned-route", type=json.loads, help=argparse.SUPPRESS)
@@ -153,6 +154,9 @@ def main(argv=None):
         parser.error('自动返回仅适用于已预检的自动批次末件')
     if args.planned_observation_style is not None and args.planned_observation_yaw is None:
         parser.error('缺少预检观察角度')
+    if args.planned_short_legs and (not args.auto_once or not args.planned_observation_style
+                                    or args.planned_route is not None):
+        parser.error('短分段仅适用于自适应预检通过的自动批次')
     if args.planned_route is not None and args.planned_observation_yaw is None:
         parser.error('--planned-route requires supervised pick-place with a batch preview')
     if automatic_trial and (args.command != 'pick-place' or not args.supervised):
@@ -175,6 +179,8 @@ def main(argv=None):
               "motion_completed": False, "grasp_verified": False, "placement_confirmed": False}
     if args.confirm_grasp_only:
         result["confirmation_mode"] = "grasp_only"
+    if args.planned_short_legs:
+        result["short_legs"] = True
     arm = None
     flow = None
     stop_state = {}
@@ -182,8 +188,26 @@ def main(argv=None):
         with (directory / "events.jsonl").open("a", encoding="utf-8") as output:
             output.write(json.dumps(event, default=serializable, allow_nan=False) + "\n")
             output.flush()
-        if (event.get('event') in {'controller_preview_speed_retry', 'controller_preview_failed'}
-                or (args.supervised and cfg.grasp.symmetric_180 and event.get('event') == 'j7_selected')):
+        kind = event.get('event')
+        # Keep the raw attempts in events.jsonl. A terminal rejection still goes
+        # into the failed result with the original SDK code and preview detail.
+        if kind == 'controller_preview_started':
+            title = {'grasp_clearance': '抓前整条路径预检', 'grasp_approach': '抓前整条路径预检',
+                     'lift': '试提后搬运路径复核', 'observation_move': '观察路径预检',
+                     'park': '返回路径预检'}.get(event['first_segment'])
+            if title:
+                print(f"{title}，共 {event['step_count']} 段。", flush=True)
+        elif kind == 'controller_preview_checked' and event['check_seconds'] >= 2.:
+            print(f"控制器预检 {event['step_index'] + 1}/{event['step_count']}，"
+                  f"{event['stage']} 用时 {event['check_seconds']:.2f} 秒。", flush=True)
+        elif kind == 'controller_preview_speed_retry':
+            print(f"{event['stage']} 调整到 {event['retry_speed_mm_s']:g} mm/s，重新预检中。", flush=True)
+        elif kind == 'controller_preview_slow_recheck':
+            print(f"{event['segment']} 预检耗时 {event['check_seconds']:.2f} 秒，"
+                  "保持空爪，重新核对起点和整条路径。", flush=True)
+        elif (kind == 'controller_preview_failed' and
+              (event.get('vendor_code'), event.get('check_result')) != (1, 24)
+              or kind == 'j7_selected' and args.supervised and cfg.grasp.symmetric_180):
             print(json.dumps(event, default=serializable, ensure_ascii=False), flush=True)
 
     try:
@@ -430,6 +454,7 @@ def main(argv=None):
                                  confirm_lift=confirm_lift if args.command not in {"dry-run", "self-test"} else arm.confirm_lift,
                                  confirm_motion=confirm_motion if args.supervised else None,
                                  auto_once=automatic_trial, planned_observation_yaw=args.planned_observation_yaw,
+                                 short_legs=args.planned_short_legs,
                                  planned_observation_style=args.planned_observation_style,
                                  planned_grasp_flip=args.planned_grasp_flip, planned_route=args.planned_route)
                 if args.command == "vision-test" and (args.visualize or args.save_frame):
@@ -509,6 +534,20 @@ def main(argv=None):
         if flow is not None:
             result.update(grasp_verified=flow.grasp_verified, motion_completed=flow.motion_completed,
                           object_gripped=flow.object_gripped, lift_completed=flow.lift_completed, object_lifted=flow.object_lifted)
+            preview = result.get('preview_failure') or {}
+            if flow.object_gripped:
+                result['operator_warning'] = (
+                    '夹爪可能仍在夹持工件，未确认放置。请勿直接复位、重跑或松爪，按现场持件停机流程处理。')
+            elif preview.get('check_result') == 255:
+                result['operator_warning'] = (
+                    f"控制器预检 {preview['segment']} 用时 {preview['check_seconds']:.3f} 秒后返回 255，"
+                    "未执行该段。请核对现场和停机状态。")
+            if 'operator_warning' in result and 'measured_chain_start_xyz_mm' in preview:
+                measured_z = preview['measured_chain_start_xyz_mm'][2]
+                target_z = preview['xyz_mm'][2]
+                result['operator_warning'] += (
+                    f'本次预检开始时实测 TCP Z 为 {measured_z:.2f} mm，'
+                    f'报错中的 Z={target_z:.2f} mm 为预检目标。')
     if automatic_trial:
         result.update(verification_method='g2_hold_after_trial_lift',
                       lift_completed=bool(flow and flow.lift_completed), object_lifted=False)
@@ -516,6 +555,8 @@ def main(argv=None):
         result["operator_confirmation_skipped"] = True
     (directory / "result.json").write_text(json.dumps(result, default=serializable, indent=2, allow_nan=False), encoding="utf-8")
     print(json.dumps(result, default=serializable, ensure_ascii=False))
+    if 'operator_warning' in result:
+        print(result['operator_warning'], file=sys.stderr, flush=True)
     return 0 if result["status"] == "ok" else 1
 
 

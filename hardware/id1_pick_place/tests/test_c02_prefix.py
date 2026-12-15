@@ -35,3 +35,27 @@ def test_speed_error_is_never_reused():
     with pytest.raises(ArmError):
         preview_candidate(arm,steps,cache)
     assert preview_candidate(arm,steps,cache)==['ok']
+
+
+@pytest.mark.parametrize('method,code,reused', [
+    ('get_inverse_kinematics', 10, True), ('get_inverse_kinematics', 1, False),
+    ('set_position', 10, False),
+])
+def test_preflight_reuses_only_identical_unsolvable_ik_prefixes(method, code, reused):
+    arm = Mock()
+    cause = ArmError('SDK_ERROR')
+    cause.vendor_method, cause.vendor_code = method, code
+    error = ArmError('CONTROLLER_PREVIEW_REJECTED')
+    error.__cause__, error.step_index = cause, 0
+    arm.preview_cartesian_chain.side_effect = [error, ['ok']]
+    cache = {}
+    first = ('ID 02 observation', np.eye(4), .02, .03)
+    with pytest.raises(ArmError):
+        preview_candidate(arm, [first], cache)
+    changed_tail = [first, ('ID 04 observation', np.eye(4), .02, .03)]
+    if reused:
+        with pytest.raises(ArmError):
+            preview_candidate(arm, changed_tail, cache)
+        assert arm.preview_cartesian_chain.call_count == 1
+    else:
+        assert preview_candidate(arm, changed_tail, cache) == ['ok']

@@ -199,6 +199,7 @@ def test_dispatch_uses_checked_order_and_parks_only_after_last(monkeypatch, tmp_
         return
     assert result == {'drift': 1, 'spare_drift': 1, 'abort': 1, 'final_mismatch': 3, 'spare_final': 3}.get(mode, 0)
     assert set(preplan.call_args.kwargs['m02_scene'][1]) == set(rows)
+    assert preplan.call_args.kwargs.get('per_item', False) == (mode != 'plan')
     assert set(preplan.call_args.args[1]) == set(order)
     assert start.call_count == int(mode != 'plan')
     assert len(scans) == (1 if mode == 'plan' else 2 if mode in {'drift', 'spare_drift', 'abort'} else 3)
@@ -232,27 +233,23 @@ def test_id01_at_edge_warns_before_placing_any_part():
     assert not pickup_reach_warnings({1: {'xy_mm': [307., -429.]}})
 
 
-def test_c02_puts_22_down_before_source_cable_when_possible():
-    problem,obs = scene()
-    problem['workflow'] = {'prefer_22_before_01': True}
-    orders = ranked_orders(problem, obs, park_pose())
-    priority = [order.index(1) < order.index(22) for _,order in orders]
-    assert any(priority) and not all(priority) and priority == sorted(priority)
-    # If ID01 occupies the ID22 goal, clearing it first remains possible.
-    obs[1]['xy_mm'] = [295,-467]
-    obs[21]['xy_mm'] = [-150,-100]
-    orders = ranked_orders(problem, obs, park_pose())
-    assert all(order.index(1) < order.index(22) for _,order in orders)
+def test_legacy_cable_options_do_not_filter_or_reorder_clear_paths():
+    problem, obs = scene()
+    expected = ranked_orders(problem, obs, park_pose())
+    assert {o.index(1) < o.index(22) for _, o in expected} == {True, False}
+    for key in ('prefer_22_before_01', 'source_cable_crosses_id22'):
+        problem['workflow'] = {key: True}
+        assert ranked_orders(problem, obs, park_pose()) == expected
+        for _, order in expected:
+            validate_order(problem, obs, order)
 
 
-def test_source_cable_keepout_applies_only_on_configured_bench():
+def test_laser_occupying_mirror_goal_must_be_moved_first():
     problem, obs = scene()
     problem['workflow'] = {'source_cable_crosses_id22': True}
-    orders = ranked_orders(problem,obs,park_pose())
-    assert all(order.index(22) < order.index(1) for _,order in orders)
-    with pytest.raises(ValueError,match='ID01'):
-        validate_order(problem,obs,[21,1,22,4])
-    obs[1]['xy_mm'] = [295,-467]
-    obs[21]['xy_mm'] = [-150,-100]
-    with pytest.raises(ValueError,match='ID01'):
-        ranked_orders(problem,obs,park_pose())
+    obs[1]['xy_mm'] = [295, -467]
+    obs[21]['xy_mm'] = [-150, -100]
+    orders = ranked_orders(problem, obs, park_pose())
+    assert orders and all(o.index(1) < o.index(22) for _, o in orders)
+    with pytest.raises(ValueError, match='ID22.*ID01'):
+        validate_order(problem, obs, [21, 22, 1, 4])

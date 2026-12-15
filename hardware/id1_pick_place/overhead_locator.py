@@ -54,10 +54,14 @@ class OverheadCalibration:
 
 
 class OverheadMarker:
-    def __init__(self, calibration: OverheadCalibration, dictionary: str, marker_id: int, z_mm: float):
+    def __init__(self, calibration: OverheadCalibration, dictionary: str, marker_id: int, z_mm: float,
+                 *, marker_size_mm: float | None = None):
         self.calibration = calibration
         self.z_mm = z_mm
         self.marker_id = marker_id
+        if marker_size_mm is not None and not (np.isfinite(marker_size_mm) and marker_size_mm > 0):
+            raise ValueError("顶标边长必须是正数")
+        self.marker_size_mm = marker_size_mm
         dictionary = marker_dictionary(dictionary)
         if not 0 <= marker_id < len(dictionary.bytesList):
             raise ValueError("标签 ID 超出字典范围")
@@ -68,6 +72,22 @@ class OverheadMarker:
 
     def measure(self, frame):
         return measure_markers((self,), frame).get(self.marker_id)
+
+    def top_tag(self, pixels):
+        """Test the printed square on its known plane, independent of table position."""
+        if self.marker_size_mm is None:
+            # No size prior. Keep the original strict duplicate check.
+            return True
+        points = self.calibration.points_on_plane(pixels, self.z_mm)
+        edges = np.roll(points, -1, axis=0) - points
+        lengths = np.linalg.norm(edges, axis=1)
+        # Six-tag surveys span 54–63 mm for nominal 60 mm top tags. Leave room
+        # for corner refinement while excluding tiny side codes before selection.
+        if not np.all(np.abs(lengths / self.marker_size_mm - 1.) <= .20):
+            return False
+        unit = edges / lengths[:, None]
+        cosines = np.sum(unit * np.roll(unit, -1, axis=0), axis=1)
+        return bool(lengths.min() >= .7 * lengths.max() and np.max(np.abs(cosines)) <= .3)
 
     def measure_corners(self, gray, corners):
         corners = np.ascontiguousarray(corners.reshape(4, 1, 2), dtype=np.float32)
@@ -101,12 +121,21 @@ def measure_markers(locators, frame):
             if ids is None:
                 continue
             for marker_id in tuple(pending):
+                locator = pending[marker_id]
                 matches = np.flatnonzero(ids.ravel() == marker_id)
-                if len(matches) > 1:
-                    raise ValueError(f"海康画面里检测到多个 ID {marker_id}")
-                if len(matches) == 1:
-                    pixels = (corners[matches[0]].reshape(4, 2) + .5) * scale - .5
-                    readings[marker_id] = pending.pop(marker_id).measure_corners(gray, pixels)
+                candidates = []
+                for index in matches:
+                    pixels = (corners[index].reshape(4, 2) + .5) * scale - .5
+                    if locator.top_tag(pixels):
+                        candidates.append(pixels)
+                if len(candidates) > 1:
+                    centers = [np.round(p.mean(axis=0), 1).tolist() for p in candidates]
+                    raise ValueError(f"海康画面里检测到多个 ID {marker_id} 顶标，原图像素中心 {centers}")
+                if candidates:
+                    reading = locator.measure_corners(gray, candidates[0])
+                    if locator.top_tag(np.asarray(reading["corners_px"])):
+                        readings[marker_id] = reading
+                        del pending[marker_id]
     return readings
 
 
@@ -154,7 +183,16 @@ def locate_many(locators, camera_index, exposures, out):
     readings = {locator.marker_id: [] for locator in locators}
     preview, best_count = None, 0
     for frame, exposure, frame_id in capture_overhead(camera_index, exposures):
-        measured = measure_markers(locators, frame)
+        try:
+            measured = measure_markers(locators, frame)
+        except ValueError as error:
+            # Preserve the failing exposure before unwinding the acquisition process.
+            image = out / 'overhead-failed.png'
+            if not cv2.imwrite(str(image), frame, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                raise OSError(f"{error}，无法保存海康诊断图") from error
+            record = dict(error=str(error), exposure_us=exposure, frame_id=frame_id, image=image.name)
+            (out / 'capture-error.json').write_text(json.dumps(record, ensure_ascii=False) + "\n")
+            raise ValueError(f"{error}，曝光 {exposure:g} µs，原图 {image}") from error
         for marker_id, reading in measured.items():
             readings[marker_id].append(dict(reading, exposure_us=exposure, frame_id=frame_id))
         if len(measured) > best_count:

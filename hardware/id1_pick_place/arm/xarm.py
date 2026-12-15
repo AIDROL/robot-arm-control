@@ -2,6 +2,7 @@
 from threading import Event
 from time import monotonic, sleep
 from datetime import datetime, timezone
+from itertools import chain
 from math import ceil
 
 import numpy as np
@@ -14,6 +15,13 @@ from .safety import check_pose, validate_path
 def sdk_pose(pose):
     pose = checked_transform(pose)
     return [*(1000. * pose[:3, 3]), *Rotation.from_matrix(pose[:3, :3]).as_euler("xyz")]
+
+
+def preview_mode(index, count):
+    """Start at the measured state, advance virtually, then close the chain."""
+    if not 0 <= index < count:
+        raise ArmError('INVALID_PREVIEW_MODE')
+    return 1 if index == 0 else (2 if index == count - 1 else 3)
 
 
 class XArm:
@@ -259,7 +267,12 @@ class XArm:
             warnings = 0
             principal_samples = 0
             peak = 0.
-            for count, sample in enumerate(self._segment_samples(start, goal), 1):
+            samples = self._segment_samples(start, goal)
+            previous = start
+            retry = None
+            count = 0
+            while (sample := next(samples, None)) is not None:
+                count += 1
                 self._check_chain_cancel()
                 target = sdk_pose(sample)
                 # The TCP query has no reference-joints argument. For later legs
@@ -282,13 +295,19 @@ class XArm:
                         raw = q
                         q = self._continuous_ik_angles(joints, raw)
                         principal_samples += int(not np.array_equal(raw, q))
-                    jump = float(np.max(np.abs(q - joints)))
+                    reference = joints
+                    if retry is not None and sample is retry[0]:
+                        # Refining the seed must not relax the original joint-step bound.
+                        if np.max(np.abs(q - retry[1])) > np.max(np.abs(q - joints)):
+                            reference = retry[1]
+                    delta = np.abs(q - reference)
+                    jump = float(np.max(delta))
                     # Same per-sample bound as the reviewed execute_five route.
                     if jump > .17:
-                        axis = int(np.argmax(np.abs(q - joints))) + 1
+                        axis = int(np.argmax(delta)) + 1
                         self._event('ik_branch_change', segment=label, sample=count, axis=axis,
                                     xyz_mm=np.round(target[:3], 3).tolist(),
-                                    previous_deg=np.rad2deg(joints).tolist(),
+                                    previous_deg=np.rad2deg(reference).tolist(),
                                     solution_deg=np.rad2deg(q).tolist())
                         raise ArmError("IK_BRANCH_CHANGE",
                                        f"J{axis} {jump:.4f} rad, {label}, sample {count}")
@@ -299,6 +318,21 @@ class XArm:
                 except ArmError as error:
                     ik_rejected = (getattr(error, "vendor_method", None) == "get_inverse_kinematics"
                                    and error.vendor_code == 10)
+                    if ik_rejected and not self.diagnose_remote_tcp and retry is None:
+                        # One IK-only refinement per segment. The midpoint is
+                        # subject to all the same checks and is never commanded.
+                        self._check_chain_cancel()
+                        self._idle(ready=True)
+                        self._check_configured_setup()
+                        self._event('ik_seed_refinement', segment=label, sample=count,
+                                    xyz_mm=np.round(target[:3], 3).tolist())
+                        retry = (sample, joints)
+                        turn = Rotation.from_matrix(previous[:3, :3].T @ sample[:3, :3]).as_rotvec()
+                        midpoint = transform(previous[:3, :3] @ Rotation.from_rotvec(.5 * turn).as_matrix(),
+                                             .5 * (previous[:3, 3] + sample[:3, 3]))
+                        samples = chain((midpoint, sample), samples)
+                        count -= 1
+                        continue
                     if ik_rejected:
                         error.failed_pose_xyz_mm = np.round(target[:3], 3).tolist()
                         error.failed_pose_rpy_deg = np.round(np.rad2deg(target[3:]), 3).tolist()
@@ -311,7 +345,9 @@ class XArm:
                     raise failure from error
                 peak = max(peak, jump)
                 joints = q
+                previous = sample
             segments.append(dict(stage=label, samples=count, static_tcp_limits=warnings,
+                                 ik_seed_refined=retry is not None,
                                  end_joints_deg=np.rad2deg(joints).tolist(), principal_samples=principal_samples,
                                  static_tcp_queried=bool(live or index == 0 or self.diagnose_remote_tcp),
                                  peak_joint_step_rad=peak))
@@ -323,10 +359,12 @@ class XArm:
         if self.supervised and not (contact_last or contact_first):
             if not poses:
                 raise ArmError('INVALID_PATH')
-            if self.initialized and self.chain_canceled is not None and len(poses) > 1:
-                # A refined path starting at the measured TCP needs the same
-                # continuous IK branch, TCP checks and FK verification as move_pose.
-                # Virtual waypoints (e.g. a future trial) have no measured seed.
+            # The first measured batch leg is checked before motion initialization.
+            # Reading its joint seed does not require enabling the arm. Keep the
+            # older static check for virtual starts and unseeded SDKs.
+            measured_batch = (not self.diagnose_remote_tcp and
+                              tuple(getattr(self.sdk, "version_number", ())) >= (2, 7, 103))
+            if (self.initialized or measured_batch) and self.chain_canceled is not None and len(poses) > 1:
                 actual = self.read_tcp_pose()
                 start = checked_transform(poses[0])
                 if (np.linalg.norm(start[:3, 3] - actual[:3, 3]) <= .0005
@@ -364,7 +402,33 @@ class XArm:
                 or not np.allclose(setup["tool_center_of_gravity_mm"], center, atol=1., rtol=0)):
             raise ArmError("TOOL_LOAD_MISMATCH")
 
-    def preview_cartesian_chain(self, steps):
+    def _preview_segment(self, label, pose, speed, acceleration, mode, before, joints):
+        """Retry only an initial, stationary, check-only speed rejection once."""
+        if type(mode) is not int or mode not in (1, 2, 3):
+            raise ArmError("INVALID_PREVIEW_MODE")
+        target = sdk_pose(pose)
+        params = dict(speed=1000. * speed, mvacc=1000. * acceleration, radius=-1,
+                      wait=False, is_radian=True, only_check_type=mode)
+        started = self.clock()
+        try:
+            self._call('set_position', *target, **params)
+        except ArmError as error:
+            raw = getattr(self.sdk, 'only_check_result', None)
+            if not (mode == 1 and self.supervised and self.chain_canceled is not None
+                    and not self.diagnose_remote_tcp and self.config.motion.adaptive_observation
+                    and error.code == 'SDK_ERROR' and error.vendor_code == 1
+                    and isinstance(raw, (int, np.integer)) and raw == 24):
+                raise
+            # The bench has accepted identical first-leg requests on a second
+            # check. Reconfirm the seed, setup and readiness before rechecking.
+            self._event('controller_preview_entry_recheck', segment=label, check_result=24,
+                        only_check_type=mode, speed_mm_s=params['speed'],
+                        first_check_seconds=round(self.clock() - started, 4))
+            self._check_start(before, joints)
+            self._check_chain_cancel()
+            self._call('set_position', *target, **params)
+
+    def preview_cartesian_chain(self, steps, *, slow_after_s=None):
         """Ask firmware to check successive poses from its virtual intermediate state."""
         if tuple(getattr(self.sdk, "version_number", ())) < (1, 11, 100):
             raise ArmError('CONTROLLER_PREVIEW_UNSUPPORTED')
@@ -374,6 +438,15 @@ class XArm:
         joints = self.read_joint_angles()
         if not steps:
             raise ArmError("INVALID_PATH")
+        # These are cached rich-report fields. Do not add another SDK request
+        # between two virtual steps just to collect timing context.
+        self._event('controller_preview_started', first_segment=steps[0][0], step_count=len(steps),
+                    firmware=list(self.sdk.version_number),
+                    reduced_mode=getattr(self.sdk, 'is_reduced_mode', None),
+                    tcp_speed_limit=getattr(self.sdk, 'tcp_speed_limit', None),
+                    tcp_acc_limit=getattr(self.sdk, 'tcp_acc_limit', None),
+                    tcp_jerk=getattr(self.sdk, 'tcp_jerk', None),
+                    self_collision_params=getattr(self.sdk, 'self_collision_params', None))
         diagnostics = []
         preview_error = None
         try:
@@ -382,25 +455,28 @@ class XArm:
                 self._check_start(before, joints)
             for index, (label, pose, speed, acceleration) in enumerate(steps):
                 self._check_chain_cancel()
-                # 1 starts from measured joints, 3 carries the virtual state forward,
-                # 2 checks the final leg and restores the virtual state to measured.
-                mode = 1 if index == 0 else (2 if index == len(steps) - 1 else 3)
+                mode = preview_mode(index, len(steps))
+                source = before if index == 0 else steps[index-1][1]
+                # The intended leg and displacement from the measured start
+                # can differ substantially. Neither reveals the firmware seed.
+                span = dict(distance_mm=round(float(np.linalg.norm(pose[:3, 3] - source[:3, 3])) * 1000., 3),
+                            chain_start_distance_mm=round(float(np.linalg.norm(pose[:3, 3] - before[:3, 3])) * 1000., 3),
+                            turn_deg=round(float(np.degrees(rotation_error(source, pose))), 3))
                 checked_at = self.clock()
                 try:
-                    self._call('set_position', *sdk_pose(pose), speed=1000. * speed,
-                               mvacc=1000. * acceleration, radius=-1, wait=False,
-                               is_radian=True, only_check_type=mode)
+                    self._preview_segment(label, pose, speed, acceleration, mode, before, joints)
                 except ArmError as error:
-                    if error.code != 'SDK_ERROR':
+                    if error.code != 'SDK_ERROR' or getattr(error, 'vendor_method', None) != 'set_position':
                         raise
                     # Snapshot the check-only subcode before any more SDK calls.
                     # A generic SDK return (e.g. 1) does not identify the rejecting leg.
                     raw = getattr(self.sdk, 'only_check_result', None)
                     check_result = int(raw) if isinstance(raw, (int, np.integer)) and not isinstance(raw, bool) else None
                     xyz = np.round(pose[:3, 3] * 1000., 3).tolist()
-                    record = dict(segment=label, step_index=index, only_check_type=mode,
+                    record = dict(segment=label, step_index=index, only_check_type=mode, **span,
                                   vendor_code=error.vendor_code, check_result=check_result,
                                   check_seconds=round(self.clock() - checked_at, 4),
+                                  measured_chain_start_xyz_mm=np.round(before[:3, 3] * 1000., 3).tolist(),
                                   xyz_mm=xyz, speed_mm_s=round(speed * 1000., 6),
                                   acceleration_mm_s2=round(acceleration * 1000., 6))
                     # Only mode 1 starts from the measured arm. Later checks
@@ -428,10 +504,15 @@ class XArm:
                     rejected.check_result = check_result
                     raise rejected from error
                 if diagnostics:
-                    diagnostics[index].update(step_index=index, only_check_type=mode,
+                    diagnostics[index].update(step_index=index, step_count=len(steps), only_check_type=mode, **span,
                                               speed_mm_s=round(1000. * speed, 6),
                                               check_seconds=round(self.clock() - checked_at, 4))
                     self._event('controller_preview_checked', **diagnostics[index])
+                    seconds = diagnostics[index]['check_seconds']
+                    if slow_after_s is not None and seconds >= slow_after_s:
+                        # Discard this partial chain. A replacement must start
+                        # at mode 1 and pass every check including the final leg.
+                        raise ArmError('BATCH_PREVIEW_SLOW', f'{label} 预检耗时 {seconds:.4f} 秒')
         except ArmError as error:
             preview_error = error
             raise

@@ -280,6 +280,7 @@ class PregraspProfile(Settings):
     grasp_clearance_mm_s: float | None = Field(None, gt=0, le=150)
     grasp_entry_mm_s: float | None = Field(None, gt=0, le=150)
     lift_entry_mm_s: float | None = Field(None, gt=0, le=150)
+    empty_entry_mm_s: float | None = Field(None, gt=0, le=150)
     split_long_moves: bool = False
     approach_acceleration_mm_s2: float = Field(20, gt=0, le=100)
     lift_acceleration_mm_s2: float = Field(20, gt=0, le=150)

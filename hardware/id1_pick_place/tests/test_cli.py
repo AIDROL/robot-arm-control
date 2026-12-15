@@ -103,6 +103,11 @@ def test_automatic_confirmation_modes_require_supervised_pick_place(argv):
     ('auto_once', 'refined_entry'),
     ('auto_once', 'refined_persistent_speed_limit'),
     ('auto_once', 'refined_kinematic_limit'),
+    ('auto_once', 'timing_slow_twice'),
+    ('auto_once', 'timing_recovers'),
+    ('auto_once', 'timing_255'),
+    ('auto_once', 'timing_held_255'),
+    ('auto_once', 'timing_short'),
     ('step_by_step', None),
     ('grasp_only', None),
     ('grasp_only', 'preview'),
@@ -141,7 +146,8 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
     })
     if fault == 'clearance_transit':
         cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'clearance_transit_mm_s': 40.})})
-    refined = fault in ('refined_speed_limit', 'refined_persistent_speed_limit', 'refined_kinematic_limit', 'refined_capped', 'refined_entry')
+    timing = (fault or '').startswith('timing_')
+    refined = timing or fault in ('refined_speed_limit', 'refined_persistent_speed_limit', 'refined_kinematic_limit', 'refined_capped', 'refined_entry')
     if refined:
         profiles = cfg.motion.pregrasp_profiles
         if fault in ('refined_capped', 'refined_entry'):
@@ -155,6 +161,8 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
             }),
             'vision': cfg.vision.model_copy(update={'marker_selection': 'specified_id', 'marker_id': 22}),
         })
+        if fault == 'timing_short':
+            cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'pregrasp_clearance_mm': 40.})})
     arm, camera = replay(cfg, object_pose=marker_pose([.31, .195, .06], np.deg2rad(32.3)))
     checked_descent_speeds = []
     if refined:
@@ -188,7 +196,7 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
         def set_position(*pose, only_check_type=0, **options):
             if not only_check_type:
                 return sdk_position(*pose, **options)
-            if only_check_type == 1 and pose[2] < arm.sdk.pose[2] - 50.:
+            if not timing and only_check_type == 1 and pose[2] < arm.sdk.pose[2] - 50.:
                 speed = options['speed']
                 checked_descent_speeds.append(speed)
                 if fault not in ('refined_speed_limit', 'refined_capped', 'refined_entry') or speed > 40.:
@@ -198,6 +206,31 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
             return 0
 
         monkeypatch.setattr(arm.sdk, 'set_position', set_position)
+    if timing:
+        # ID01 2026-12-15. Feed elapsed times to the real preview code via
+        # the replay clock. A transfer error before or after closing is fatal.
+        durations = dict(grasp_clearance=.5616, grasp_approach=2.4518, trial_lift=3.8086,
+                         lift=6.6257, transfer=7.7246, lower=6.9394, release_height=5.2276, retreat=2.3292)
+        previews = []
+        original_preview = arm._preview_segment
+
+        def timed_preview(label, pose, speed, acc, mode, before, joints):
+            if label in durations:
+                if mode == 1:
+                    previews.append([])
+                previews[-1].append((label, pose.tolist(), speed, acc, mode))
+                if label == 'transfer' and ((arm.carrying and fault in ('timing_held_255', 'timing_slow_twice'))
+                                           or (not arm.carrying and fault == 'timing_255')):
+                    arm.pause(8.0021)
+                    arm.sdk.only_check_result = 255
+                    err = ArmError('SDK_ERROR', 'set_position returned 1')
+                    err.vendor_method, err.vendor_code = 'set_position', 1
+                    raise err
+                slow = fault == 'timing_slow_twice' or (fault == 'timing_recovers' and len(previews) == 1)
+                arm.pause(durations[label] if slow else .4)
+            return original_preview(label, pose, speed, acc, mode, before, joints)
+
+        monkeypatch.setattr(arm, '_preview_segment', timed_preview)
     camera_events = []
     camera.start = lambda: camera_events.append('start')
     camera.stop = lambda: camera_events.append('stop')
@@ -275,12 +308,15 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
         args.append('--confirm-grasp-only')
     if refined:
         args.append('--planned-observation-yaw=0')
+    if fault == 'timing_short':
+        args.extend(['--planned-observation-style=fixed', '--planned-short-legs'])
     if fault == 'preview':
         monkeypatch.setattr(camera, 'preview_rgb', lambda: None, raising=False)
         publisher = Mock(return_value=nullcontext())
         monkeypatch.setattr('arm.preview.publish', publisher)
         args.extend(['--preview-dir', str(tmp_path / 'preview')])
-    succeeds = fault in (None, 'camera_startup_retry', 'preview', 'clearance_transit', 'blank_input', 'refined_speed_limit', 'refined_capped', 'refined_entry')
+    succeeds = fault in (None, 'camera_startup_retry', 'preview', 'clearance_transit', 'blank_input',
+                         'refined_speed_limit', 'refined_capped', 'refined_entry', 'timing_recovers', 'timing_short')
     assert cli.main(args) == (0 if succeeds else 1)
     if fault == 'preview':
         publisher.assert_called_once()
@@ -298,7 +334,48 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
         assert ended['release_height']['speed_m_s'] == pytest.approx(.004)
         distance = ended['grasp_clearance']['actual_tcp_m'][2][3] - ended['grasp_approach']['actual_tcp_m'][2][3]
         assert distance == pytest.approx(cfg.motion.pregrasp_clearance_m)
-    if refined:
+    if fault == 'timing_short':
+        assert result['short_legs'] and len(previews) == 2
+        for stage in ('grasp_clearance', 'lift', 'transfer', 'lower'):
+            actual = [r for r in events if r['stage'] == stage and r['event'] == 'ended']
+            checked = [s for s in previews[int(stage != 'grasp_clearance')] if s[0] == stage]
+            assert len(checked) == len(actual) >= 2
+            for (_, pose, rate, acc, _), move_event in zip(checked, actual):
+                np.testing.assert_allclose(move_event['target_tcp_m'], pose)
+                assert (move_event['speed_m_s'], move_event['acceleration_m_s2']) == (rate, acc)
+    elif timing:
+        started = [e['stage'] for e in events if e.get('event') == 'started']
+        rechecks = [e for e in events if e.get('event') == 'controller_preview_slow_recheck']
+        if fault in ('timing_slow_twice', 'timing_recovers'):
+            assert previews[0] == previews[1]
+            assert len(rechecks) == 1 and rechecks[0]['segment'] == 'transfer'
+            assert rechecks[0]['check_seconds'] == 7.7246
+        else:
+            assert not rechecks
+            assert result['preview_failure']['check_result'] == 255
+            assert result['preview_failure']['check_seconds'] == 8.0021
+        if fault in ('timing_slow_twice', 'timing_255'):
+            assert not result['object_gripped']
+            assert not set(started).intersection({'grasp_clearance', 'grasp_approach', 'close', 'trial_lift'})
+            assert len(previews) == (2 if fault == 'timing_slow_twice' else 1)
+            if fault == 'timing_slow_twice':
+                assert result['error_code'] == 'CONTROLLER_PREVIEW_SLOW'
+            else:
+                assert '8.002 秒后返回 255' in result['operator_warning']
+                assert '实测 TCP Z' in result['operator_warning'] and '预检目标' in result['operator_warning']
+        elif fault == 'timing_held_255':
+            assert len(previews) == 2
+            assert result['object_gripped'] and result['lift_completed'] and not result['object_lifted']
+            assert '可能仍在夹持' in result['operator_warning']
+            report = result['preview_failure']
+            assert report['measured_chain_start_xyz_mm'] == pytest.approx(arm.sdk.pose[:3], abs=.001)
+            assert report['measured_chain_start_xyz_mm'][2] != report['xyz_mm'][2]
+            assert '预检目标' in result['operator_warning']
+            assert not set(started).intersection({'lift', 'transfer', 'release'})
+        else:
+            assert len(previews) == 3
+            assert all(started.count(s) == 1 for s in ('close', 'lift', 'transfer', 'lower', 'release'))
+    elif refined:
         expected = {'refined_speed_limit': [60., 40.], 'refined_persistent_speed_limit': [60., 40., 20.],
                     'refined_kinematic_limit': [60.], 'refined_capped': [40.], 'refined_entry': [60., 40.]}
         assert checked_descent_speeds == pytest.approx(expected[fault])
@@ -355,4 +432,7 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
         assert sum(row.get('stage') == 'release' and row.get('event') == 'started' for row in events) == 1
     else:
         assert result['stop_confirmed']
-        assert not any(row.get('stage') in {'transfer', 'release'} for row in events)
+        # A successful check-only transfer can precede an abort. No physical
+        # transfer or release phase may have started.
+        assert not any(row.get('stage') in {'transfer', 'release'} and row.get('event') != 'controller_preview_checked'
+                       for row in events)
