@@ -181,6 +181,7 @@ def main(argv=None):
         result["confirmation_mode"] = "grasp_only"
     if args.planned_short_legs:
         result["short_legs"] = True
+        result["continuous_paths"] = True
     arm = None
     flow = None
     stop_state = {}
@@ -200,11 +201,15 @@ def main(argv=None):
         elif kind == 'controller_preview_checked' and event['check_seconds'] >= 2.:
             print(f"控制器预检 {event['step_index'] + 1}/{event['step_count']}，"
                   f"{event['stage']} 用时 {event['check_seconds']:.2f} 秒。", flush=True)
+        elif kind == 'controller_preview_finished' and event['controller_steps'] > 1:
+            print(f"本组运动学检查 {event['kinematics_seconds']:.1f} 秒，"
+                  f"控制器预检 {event['check_seconds']:.1f} 秒，"
+                  f"其中 {event['through_points']} 个中间点按连续直线检查。", flush=True)
         elif kind == 'controller_preview_speed_retry':
             print(f"{event['stage']} 调整到 {event['retry_speed_mm_s']:g} mm/s，重新预检中。", flush=True)
-        elif kind == 'controller_preview_slow_recheck':
-            print(f"{event['segment']} 预检耗时 {event['check_seconds']:.2f} 秒，"
-                  "保持空爪，重新核对起点和整条路径。", flush=True)
+        elif kind == 'controller_preview_slow':
+            print(f"抓前路径预检通过，{event['segment']} 响应较慢，用时 {event['check_seconds']:.2f} 秒。"
+                  "试提后将从实测位置复核搬运路径。", flush=True)
         elif (kind == 'controller_preview_failed' and
               (event.get('vendor_code'), event.get('check_result')) != (1, 24)
               or kind == 'j7_selected' and args.supervised and cfg.grasp.symmetric_180):
@@ -289,6 +294,7 @@ def main(argv=None):
                         gripper_authorize=lambda: require_authorization(cfg.safety.gripper_motion_enabled, args.authorize_gripper, canceled=canceled),
                     )
                     arm.supervised = args.supervised
+                    arm.continuous_paths = args.planned_short_legs
                     if args.planned_observation_yaw is not None:
                         arm.chain_canceled = canceled
                         arm.diagnose_remote_tcp = False

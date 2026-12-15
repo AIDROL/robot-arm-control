@@ -82,18 +82,21 @@ def test_deferred_firmware_segments_still_get_sampled_ik_and_fk(chain, late_jump
         with pytest.raises(ArmError, match='IK_BRANCH_CHANGE') as rejected:
             id1_task.preview_candidate(arm, steps, {}, entry_count=1)
         assert rejected.value.step_index == 2
+        sdk.set_position.assert_not_called()
     else:
         report = id1_task.preview_candidate(arm, steps, {}, entry_count=1)
         assert [row.get('only_check_type') for row in report] == [1, None, None]
         assert sdk.get_forward_kinematics.call_args.args[0][0] == pytest.approx(.06)
-    assert sdk.set_position.call_count == 1 and sdk.set_position.call_args.kwargs['only_check_type'] == 1
+        assert sdk.set_position.call_count == 1 and sdk.set_position.call_args.kwargs['only_check_type'] == 1
     assert not arm.activated and not sdk.commands
 
 
 @pytest.mark.parametrize('fault, expected', [
-    ('cancel', 'JOB_CANCELED'), ('drift', 'CONTROLLER_PREVIEW_POSITION_CHANGED'), ('255', 'SDK_ERROR')
+    ('cancel', 'JOB_CANCELED'), ('drift', 'CONTROLLER_PREVIEW_POSITION_CHANGED'), ('255', 'SDK_ERROR'),
+    ('gripped', 'INVALID_PREGRIP_STATE'), ('carrying', 'INVALID_PREGRIP_STATE'),
+    ('partial', 'CONTROLLER_PREVIEW_INCOMPLETE'),
 ])
-def test_slow_pregrip_recheck_requires_unchanged_seed_and_never_retries_255(chain, fault, expected):
+def test_slow_pregrip_requires_complete_chain_and_unchanged_seed_without_retry(chain, fault, expected):
     from arm.pick_place import PickPlace
     arm, steps = chain
     modes = []
@@ -102,29 +105,36 @@ def test_slow_pregrip_recheck_requires_unchanged_seed_and_never_retries_255(chai
         modes.append(kwargs['only_check_type'])
         if len(modes) == 2:
             arm.pause(6.)
-        if len(modes) == 5:
+        if fault == '255' and len(modes) == 3:
             arm.sdk.only_check_result = 255
             return 1
         return 0
 
     def emit(row):
-        if row.get('event') == 'controller_preview_slow_recheck':
+        if row.get('event') == 'controller_preview_slow':
             if fault == 'cancel':
-                arm.chain_canceled = lambda: True
-            if fault == 'drift':
+                flow.canceled = lambda: True
+            elif fault == 'drift':
                 arm.sdk.j7 += .01
+            elif fault == 'gripped':
+                flow.object_gripped = True
+            elif fault == 'carrying':
+                arm.carrying = True
 
     arm.sdk.set_position.side_effect = check
+    if fault == 'partial':
+        preview = arm.preview_cartesian_chain
+        arm.preview_cartesian_chain = lambda candidate: preview(candidate)[:-1]
     flow = PickPlace(arm.config, arm, None, emit)
     with pytest.raises(ArmError, match=expected) as exc:
         flow._preview_refined_chain(steps, origin=arm.read_tcp_pose(), before_grip=True)
-    assert modes == ([1, 3, 2, 1, 3] if fault == '255' else [1, 3, 2])
+    assert modes == [1, 3, 2]
     if fault == '255':
         assert exc.value.preview_failure['check_result'] == 255
     assert not arm.activated and not arm.sdk.commands
 
 
-@pytest.mark.parametrize('cause', ['jump', 'fk', 'joints', 'cancel', 'load', 'bad_tcp', 'firmware', 'drift'])
+@pytest.mark.parametrize('cause', ['jump', 'fk', 'joints', 'cancel', 'load', 'bad_tcp', 'bad_joint', 'firmware', 'drift'])
 def test_preview_fails_closed(chain, cause):
     arm, steps = chain
     sdk = arm.sdk
@@ -140,6 +150,8 @@ def test_preview_fails_closed(chain, cause):
         sdk.tcp_load = [9., [0., 0., 0.]]
     elif cause == 'bad_tcp':
         sdk.is_tcp_limit = lambda *a, **k: (0, None)
+    elif cause == 'bad_joint':
+        sdk.is_joint_limit = lambda *a, **k: (0, None)
     elif cause == 'firmware':
         sdk.version_number = (2, 7, 102)
     elif cause == 'drift':
@@ -148,7 +160,8 @@ def test_preview_fails_closed(chain, cause):
             return 0, [*sdk.pose[:2], sdk.pose[2]+1000*args[0][0], *sdk.pose[3:]]
         sdk.get_forward_kinematics = moved
     codes = {'jump': 'IK_BRANCH_CHANGE', 'fk': 'IK_FK_MISMATCH', 'joints': 'JOINT_LIMIT',
-             'cancel': 'JOB_CANCELED', 'load': 'TOOL_LOAD_MISMATCH', 'bad_tcp': 'TCP_LIMIT',
+             'cancel': 'JOB_CANCELED', 'load': 'TOOL_LOAD_MISMATCH', 'bad_tcp': 'INVALID_TCP_LIMIT_FEEDBACK',
+             'bad_joint': 'INVALID_JOINT_LIMIT_FEEDBACK',
              'firmware': 'SEEDED_IK_UNSUPPORTED', 'drift': 'CONTROLLER_PREVIEW_POSITION_CHANGED'}
     with pytest.raises(ArmError, match=codes[cause]):
         arm.preview_cartesian_chain(steps)
@@ -626,18 +639,21 @@ def test_principal_ik_representation_from_c02_measurements(chain,fault):
     def solve(pose, **kw):
         nonlocal previous
         np.testing.assert_allclose(kw['ref_angles'],previous,atol=1e-8)
-        previous = previous.copy()
-        previous[0] += .0007
-        previous[1] += .001
-        previous[-1] -= .0061
-        poses[previous[1]] = pose
-        q = (previous+np.pi)%(2*np.pi)-np.pi
+        candidate = previous.copy()
+        candidate[0] += .0007
+        candidate[1] += .001
+        candidate[-1] -= .0061
+        poses[candidate[1]] = pose
+        q = (candidate+np.pi)%(2*np.pi)-np.pi
         if fault == 'jump':
             q[6] -= .25
         if fault == 'wrong_axis':
             q[2] -= 2*np.pi
         if fault == 'raw_turn':
             q[0] += 2*np.pi
+        # A discontinuous solution cannot become the midpoint's IK seed.
+        if not fault:
+            previous = candidate
         return 0,q.tolist()
 
     def fk(q,**kw):

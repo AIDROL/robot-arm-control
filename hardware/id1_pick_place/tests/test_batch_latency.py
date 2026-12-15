@@ -152,7 +152,8 @@ def test_replanned_chain_cannot_return_a_partial_success(planning):
         id1_task.plan_m02_orders(*args)
 
 
-@pytest.mark.parametrize('fault', ['fast', 'slow', 'late_ik', 'drift', 'write_enabled', 'incomplete'])
+@pytest.mark.parametrize('fault', ['fast', 'slow', 'late_ik', 'drift', 'write_enabled', 'incomplete',
+                                   'wrong_stage', 'cancel'])
 def test_per_item_preview_checks_initial_observation_and_full_ik(planning, fault):
     args, calls = planning
     arm, start = args[:2]
@@ -168,6 +169,10 @@ def test_per_item_preview_checks_initial_observation_and_full_ik(planning, fault
                 arm.sdk.j7 += .01
             if fault == 'incomplete':
                 return rows[:-1]
+            if fault == 'wrong_stage':
+                rows[-1]['stage'] = 'unexpected'
+            if fault == 'cancel':
+                arm.chain_canceled = lambda: True
         return rows
     arm._continuous_chain = solve
     def reply(*pose, **kw):
@@ -177,11 +182,16 @@ def test_per_item_preview_checks_initial_observation_and_full_ik(planning, fault
     arm.sdk.set_position.side_effect = reply
     if fault not in ('fast', 'slow'):
         reason = {'late_ik':'IK_FK_MISMATCH', 'drift':'CONTROLLER_PREVIEW_POSITION_CHANGED',
-                  'write_enabled':'INVALID_BATCH_PREVIEW', 'incomplete':'CONTROLLER_PREVIEW_INCOMPLETE'}[fault]
+                  'write_enabled':'INVALID_BATCH_PREVIEW', 'incomplete':'CONTROLLER_PREVIEW_INCOMPLETE',
+                  'wrong_stage':'CONTROLLER_PREVIEW_INCOMPLETE', 'cancel':'JOB_CANCELED'}[fault]
         with pytest.raises(ArmError, match=reason):
             id1_task.plan_m02_orders(*args, per_item=True)
+        arm.sdk.set_position.assert_not_called()
+        arm.check_path.assert_not_called()
         return
     report, selected = id1_task.plan_m02_orders(*args, per_item=True)
+    assert len(calls) == 1
+    arm.check_path.assert_not_called()
     assert report['status'] == 'entry_checked' and list(selected) == [1]
     modes = [c.kwargs['only_check_type'] for c in arm.sdk.set_position.call_args_list]
     # The 109-degree entry is split up front, even if its first check is fast.
@@ -194,6 +204,104 @@ def test_per_item_preview_checks_initial_observation_and_full_ik(planning, fault
     assert [r['stage'] for r in report['segments']] == [s[0] for s in calls[-1]]
     assert calls[-1][-1][0] == 'park' and any(s[0].endswith('transfer') for s in calls[-1])
     np.testing.assert_allclose(start, arm.read_tcp_pose())
+
+
+@pytest.mark.parametrize('flag,value', [
+    ('authorize', lambda: None), ('gripper_authorize', lambda: None), ('initialized', True),
+    ('activated', True), ('gripper_activated', True), ('gripper_initialized', True),
+    ('carrying', True), ('diagnose_remote_tcp', True), ('supervised', False), ('chain_canceled', None),
+])
+def test_partial_firmware_requires_read_only_planner(planning, flag, value):
+    args, calls = planning
+    arm, start = args[:2]
+    setattr(arm, flag, value)
+    try:
+        with pytest.raises(ArmError, match='INVALID_BATCH_PREVIEW'):
+            arm.preview_cartesian_chain([('a', start, .01, .02), ('b', start, .01, .02)],
+                                        firmware_prefix_count=1)
+    finally:
+        arm.activated = arm.gripper_activated = False
+    assert not calls
+    arm.sdk.set_position.assert_not_called()
+
+
+@pytest.mark.parametrize('count', (0, -1, 2, True, 1.))
+def test_invalid_firmware_prefix_never_checks_a_partial_path(planning, count):
+    args, calls = planning
+    arm, start = args[:2]
+    with pytest.raises(ArmError, match='INVALID_BATCH_PREVIEW'):
+        arm.preview_cartesian_chain([('a', start, .01, .02)], firmware_prefix_count=count)
+    assert not calls
+    arm.sdk.set_position.assert_not_called()
+
+
+@pytest.mark.parametrize('fail_at', [None, 1, 2])
+def test_continuous_firmware_prefix_ends_at_checked_endpoint(planning, fail_at):
+    args, calls = planning
+    arm, start = args[:2]
+    arm.continuous_paths = True
+    steps = []
+    for i in range(1, 5):
+        pose = start.copy()
+        pose[0, 3] += i * .02
+        steps.append(('ID 01 observation', pose, .02, .03))
+
+    def reply(*pose, **params):
+        if arm.sdk.set_position.call_count - 1 == fail_at:
+            arm.sdk.only_check_result = 21
+            return 1
+        return 0
+
+    arm.sdk.set_position.side_effect = reply
+    if fail_at is not None:
+        with pytest.raises(ArmError, match='CONTROLLER_PREVIEW_REJECTED') as rejected:
+            id1_task.preview_candidate(arm, steps, {}, entry_count=3)
+        assert rejected.value.preview_failure['radius_mm'] == (0. if fail_at == 1 else -1.)
+    else:
+        report = id1_task.preview_candidate(arm, steps, {}, entry_count=3)
+        assert [r.get('radius_mm') for r in report] == [0., 0., -1., None]
+        assert [r.get('step_count') for r in report] == [3, 3, 3, None]
+        assert [c.kwargs['only_check_type'] for c in arm.sdk.set_position.call_args_list] == [1, 3, 2]
+        assert [c.kwargs['radius'] for c in arm.sdk.set_position.call_args_list] == [0., 0., -1.]
+    assert len(calls) == 1 and calls[0] is steps
+
+
+@pytest.mark.parametrize('limit', ('first_path', 'all_paths', 'seed'))
+def test_per_item_tcp_limit_only_replaces_rejected_observation(planning, monkeypatch, limit):
+    args, calls = planning
+    arm, start, configs = args[:3]
+    cfg = configs[0]
+    configs[0] = cfg.model_copy(update={'grasp': cfg.grasp.model_copy(update={'symmetric_180': True})})
+
+    def options(flow, current, xy):
+        for dx, style in ((-.045, 'left'), (.045, 'right')):
+            view = current.copy()
+            view[0, 3] += dx
+            yield [current, view], style
+
+    monkeypatch.setattr(PickPlace, '_observation_options', options)
+    solved, attempts = arm._continuous_chain, []
+    def solve(origin, seed, steps, **opts):
+        np.testing.assert_allclose(origin, start)
+        attempts.append(steps[0][1][0, 3] - origin[0, 3])
+        if attempts[-1] < 0 or limit != 'first_path':
+            # Exercise the actual sampled TCP gate on the rejected path.
+            return type(arm)._continuous_chain(arm, origin, seed, steps, **opts)
+        return solved(origin, seed, steps, **opts)
+    arm._continuous_chain = solve
+    arm.sdk.is_tcp_limit = lambda pose, **kw: (0, limit == 'seed' or bool(abs(pose[0] - start[0, 3]*1000.) > 1e-6))
+    if limit == 'first_path':
+        report, _ = id1_task.plan_m02_orders(*args, per_item=True)
+        assert report['parts'][0]['observation_style'] == 'right'
+        assert report['parts'][0]['route_choice'] == 2
+        assert arm.sdk.set_position.call_count == 1 and len(calls) == 1
+        assert arm.sdk.set_position.call_args.args[0] == pytest.approx(1000.*(start[0, 3] + .045))
+    else:
+        with pytest.raises(ArmError, match='TCP_LIMIT' if limit == 'seed' else 'BATCH_NO_VALID_ROUTE.*TCP_LIMIT'):
+            id1_task.plan_m02_orders(*args, per_item=True)
+        arm.sdk.set_position.assert_not_called()
+    assert attempts == pytest.approx([-.045] if limit == 'seed' else [-.045, .045])
+    arm.check_path.assert_not_called()
 
 
 def test_per_item_255_aborts_without_replaying_short_entry(planning):
@@ -266,7 +374,7 @@ def test_short_entry_does_not_select_full_length_id21_descent(planning, monkeypa
     assert checked[:5] == pytest.approx([330.424667, 260.849333, 191.274, 151.274, 181.274])
     for stage in ('grasp_clearance', 'lift'):
         assert sum(s[0] == stage for s in route) == 3
-        assert sum(s[0] == f'ID 01 {stage}' for s in calls[1]) == 3
+        assert sum(s[0] == f'ID 01 {stage}' for s in calls[0]) == 3
 
 
 def test_id21_slow_empty_descent_does_not_repeat_successful_pregrip_chain(planning):

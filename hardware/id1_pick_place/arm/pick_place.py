@@ -28,6 +28,7 @@ from .geometry import (
     yaw_of,
 )
 from .m02 import park_pose
+from .strokes import checked_stages, strokes
 from .perception import MarkerTracker
 from .pregrasp import align_rgb, measure_marker, plan_target, rotate_target, select_target
 
@@ -67,8 +68,8 @@ def transit_waypoints(start, goals, split, *, pickup=False, max_distance=.25, ma
 # Bound distance / rate, not acceleration time or firmware response latency.
 PICK_LEG_SECONDS = 4.
 PICK_VERTICAL_LEG_M = .075
-# Apply this margin only to the suffix that must be checked again loaded.
-PREGRIP_RECHECK_SECONDS = 6.
+# Report controller latency without rejecting a successful chain.
+PREGRIP_SLOW_NOTICE_SECONDS = 6.
 PICK_ONLY_STAGES = {'grasp_clearance', 'grasp_approach', 'trial_lift'}
 EMPTY_ENTRY_STAGES = {'observation', 'observation_move', 'pregrasp_transfer', 'park'}
 
@@ -200,6 +201,7 @@ class PickPlace:
         self._stage_paths = {}
         self._preview_speed_limits = {}
         self._checked_vertical = {}
+        self._checked_stages = {}
         self._empty_entry = {}
         self.tracker = self._tracker()
         self.iterations = 0
@@ -263,8 +265,26 @@ class PickPlace:
         if check_held:
             self.arm.check_held()
 
+    def _move_path(self, name, legs, acceleration, *, check_held=False):
+        """Dispatch only the points authorized by the current measured preview."""
+        if not legs:
+            return None
+        if self.arm.continuous_paths:
+            rate_cap = self._preview_speed_limits.get(name, np.inf)
+            requested = [(p, min(rate_cap, v)) for p,v in legs]
+            if name in self._empty_entry:
+                requested[0] = (requested[0][0], self._empty_entry[name][1])
+            commands = strokes(self._checked_stages.pop(name, None), requested, acceleration)
+        else:
+            commands = [(p, v, (), None) for p,v in legs]
+        for goal, speed, via, start in commands:
+            options = dict(via=via, expected_start=start) if start is not None else {}
+            result = self._move(name, goal, speed=speed, acceleration=acceleration,
+                                check_held=check_held, **options)
+        return result
+
     def _move(self, name, goal, *, speed=None, check_held=False, deadline=None,
-              contact=False, contact_first=False, acceleration=None):
+              contact=False, contact_first=False, acceleration=None, via=(), expected_start=None):
         with self.phase(name) as details:
             self._motion_watch(check_held)
             if self.arm.supervised:
@@ -282,10 +302,12 @@ class PickPlace:
             speed = min(speed, self._preview_speed_limits.get(name, speed))
             if name in self._empty_entry:
                 checked, rate = self._empty_entry.pop(name)
-                if not np.allclose(checked, goal, atol=1e-10, rtol=0) or not 0 < rate <= speed:
+                if not np.allclose(checked, via[0] if via else goal, atol=1e-10, rtol=0) or not 0 < rate <= speed:
                     raise ArmError('CONTROLLER_PREVIEW_PATH_CHANGED')
                 speed = rate
             details.update(target_tcp_m=goal.tolist(), speed_m_s=speed, acceleration_m_s2=acceleration)
+            if via:
+                details.update(through_tcp_m=[p.tolist() for p in via])
             initial_joints = self.arm.read_joint_angles() if name == 'pregrasp_rotation' else None
             motion_started = self.arm.clock()
             joint7_samples = [(motion_started, float(initial_joints[6]))] if initial_joints is not None else []
@@ -293,10 +315,11 @@ class PickPlace:
                 self._motion_watch(check_held)
                 if initial_joints is not None:
                     joint7_samples.append((self.arm.clock(), float(self.arm.read_joint_angles()[6])))
+            options = dict(via=via, expected_start=expected_start) if expected_start is not None else {}
             sample = self.arm.move_pose(goal, speed, deadline=deadline,
                                         monitor=watch,
                                         contact=contact, contact_first=contact_first,
-                                        acceleration=acceleration)
+                                        acceleration=acceleration, **options)
             details.update(actual_tcp_m=sample[0].tolist(),
                            actual_joints_rad=self.arm.read_joint_angles().tolist())
             if initial_joints is not None:
@@ -475,8 +498,7 @@ class PickPlace:
         steps = self.park_steps(start)
         if steps:
             self._preview_refined_chain(steps)
-            for name, point, rate, acc in steps:
-                self._move(name, point, speed=rate, acceleration=acc)
+            self._move_path('park', [(p,v) for _,p,v,_ in steps], steps[0][3])
         self._check_cancel()
         actual, _ = self.arm.read_settled_pose()
         if not self._pose_matches(actual, park_pose()):
@@ -497,9 +519,9 @@ class PickPlace:
                 self._grip("open", closing=False)
         sample = current
         profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
-        for waypoint in path[1:]:
-            sample = self._move("observation_move", waypoint, speed=profile.observation_mm_s/1000.,
-                                acceleration=profile.transfer_acceleration_mm_s2/1000.)
+        if len(path) > 1:
+            sample = self._move_path('observation_move', [(p, profile.observation_mm_s/1000.) for p in path[1:]],
+                                     profile.transfer_acceleration_mm_s2/1000.)
         return sample
 
     def _observation_paths(self, current, coarse_xy):
@@ -1042,9 +1064,7 @@ class PickPlace:
                                and 'grasp_clearance' in self._checked_vertical)
             if not checked_descent:
                 self.arm.check_path([current, *descent, target, trial])
-            for waypoint, rate in legs:
-                self._move("grasp_clearance", waypoint, speed=rate,
-                           acceleration=profile.lift_acceleration_mm_s2 / 1000.)
+            self._move_path('grasp_clearance', legs, profile.lift_acceleration_mm_s2 / 1000.)
             if checked_descent:
                 actual = self.arm.read_tcp_pose()
                 if not self._pose_matches(actual, clearance):
@@ -1225,11 +1245,11 @@ class PickPlace:
         motion = self.config.motion
         profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
         self._checked_vertical.clear()
+        self._checked_stages.clear()
         if before_grip:
             if origin is None or self.object_gripped or self.arm.carrying:
                 raise ArmError('INVALID_PREGRIP_STATE')
             seed = self.arm.read_joint_angles()
-            rechecked = False
         first_rate = None
         entry_retries = 0
         initial_speeds = {stage: self._preview_speed_limits.get(stage, speed) for stage, _, speed, _ in steps}
@@ -1281,29 +1301,26 @@ class PickPlace:
             else:
                 self._check_cancel()
                 if before_grip:
-                    # Only a completed, successful chain is eligible. Never retry
-                    # a 255 or use a virtual point as the new measured start.
                     if (not checks or len(checks) != len(candidate)
                             or any(row.get('stage') != step[0] for row, step in zip(checks, candidate))):
                         raise ArmError('CONTROLLER_PREVIEW_INCOMPLETE')
-                    # A successful empty descent is never repeated with a
-                    # payload. Its latency cannot justify replaying the chain.
-                    repeated = [row for row in checks if row['stage'] not in PICK_ONLY_STAGES]
-                    if not repeated:
+                    # Latency alone does not invalidate a successful preview.
+                    # The loaded path is checked anew from the measured trial lift.
+                    placement = [row for row in checks if row['stage'] not in PICK_ONLY_STAGES]
+                    if not placement:
                         raise ArmError('CONTROLLER_PREVIEW_INCOMPLETE')
-                    slowest = max(repeated, key=lambda row: row['check_seconds'])
+                    slowest = max(placement, key=lambda row: row['check_seconds'])
                     seconds = slowest['check_seconds']
-                    if seconds >= PREGRIP_RECHECK_SECONDS:
-                        stage = slowest['stage']
-                        if rechecked:
-                            raise ArmError('CONTROLLER_PREVIEW_SLOW',
-                                           f'{stage} 空爪复核仍耗时 {seconds:.4f} 秒，已取消本次抓取')
-                        self.emit(dict(stage='placement_preflight', event='controller_preview_slow_recheck',
-                                       segment=stage, check_seconds=seconds, threshold_s=PREGRIP_RECHECK_SECONDS))
-                        self.arm._check_start(origin, seed)
-                        rechecked = True
-                        continue
+                    if seconds >= PREGRIP_SLOW_NOTICE_SECONDS:
+                        self.emit(dict(stage='placement_preflight', event='controller_preview_slow',
+                                       segment=slowest['stage'], check_seconds=seconds,
+                                       threshold_s=PREGRIP_SLOW_NOTICE_SECONDS))
+                        self._check_cancel()
+                    if self.object_gripped or self.arm.carrying:
+                        raise ArmError('INVALID_PREGRIP_STATE')
                     self.arm._check_start(origin, seed)
+                if self.arm.continuous_paths:
+                    self._checked_stages = checked_stages(candidate, checks, before_grip=before_grip)
                 if (origin is not None and candidate
                         and candidate[0][0] in ('grasp_clearance', 'lift')):
                     name = candidate[0][0]
@@ -1388,14 +1405,11 @@ class PickPlace:
         profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
         ascent = self._vertical_legs('lift', current, lift, profile.lift_mm_s / 1000.)
         self._stage_paths["lift"] = [current, *(pose for pose, _ in ascent)]
-        for waypoint, rate in ascent:
-            self._move("lift", waypoint, check_held=True, speed=rate,
-                       acceleration=profile.lift_acceleration_mm_s2 / 1000.)
+        self._move_path("lift", ascent, profile.lift_acceleration_mm_s2 / 1000., check_held=True)
         if self.arm.supervised:
             self._stage_paths["transfer"] = [lift, *travel]
-            for waypoint in travel:
-                self._move("transfer", waypoint, check_held=True, speed=profile.transfer_mm_s / 1000.,
-                           acceleration=profile.transfer_acceleration_mm_s2 / 1000.)
+            self._move_path("transfer", [(p, profile.transfer_mm_s / 1000.) for p in travel],
+                            profile.transfer_acceleration_mm_s2 / 1000., check_held=True)
             if not motion.combine_transfer_motion:
                 with self.phase("rotate_at_transfer_height"):
                     self.arm.rotate_j7(
@@ -1412,9 +1426,8 @@ class PickPlace:
                                   else profile.approach_acceleration_mm_s2)
             descent = self._transit(rotated, [pre_release], max_distance=.120)
             self._stage_paths["lower"] = [rotated, *descent]
-            for waypoint in descent:
-                self._move("lower", waypoint, speed=transit_speed or profile.approach_mm_s / 1000.,
-                           check_held=True, acceleration=lower_acceleration / 1000.)
+            self._move_path("lower", [(p, transit_speed or profile.approach_mm_s / 1000.) for p in descent],
+                            lower_acceleration / 1000., check_held=True)
         else:
             self._move("lower", pre_release, speed=motion.approach_speed_m_s, check_held=True)
         contact = self.config.placement.offset_m < 0.

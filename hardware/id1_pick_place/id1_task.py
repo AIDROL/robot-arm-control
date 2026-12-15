@@ -450,6 +450,7 @@ def preplan_batch(jobs, observations, *, recover_ready=False, speed_scale=1., ro
                             print(f"控制器预检 {completed}/{event['step_count']}，{event['stage']} "
                                   f"用时 {event['check_seconds']:.2f} 秒。", flush=True)
                     if event.get('event') in ('controller_preview_started', 'controller_preview_failed',
+                                              'controller_preview_finished',
                                               'controller_preview_checked', 'batch_preview_replan',
                                               'controller_preview_entry_recheck', 'ik_branch_change', 'ik_seed_refinement'):
                         with (out / 'controller-preview.jsonl').open('a', encoding='utf-8') as log:
@@ -480,6 +481,8 @@ def preplan_batch(jobs, observations, *, recover_ready=False, speed_scale=1., ro
     if warnings:
         print(f"后续路径有 {warnings} 个采样从初始姿态静态查询报限位。实机逐段重检，限位即停。", flush=True)
     if per_item:
+        print(f"本轮首条路径控制器预检用时 "
+              f"{sum(s['check_seconds'] for s in report['segments'][:report['controller_steps']]):.1f} 秒。", flush=True)
         print(f"整轮 {len(report['segments'])} 段运动学通过，控制器已检查起始路径 "
               f"{report['controller_steps']} 段。后续按件实测预检。{out / 'plan.json'}", flush=True)
     else:
@@ -502,10 +505,13 @@ def plan_m02_orders(arm, start, configs, observations, canceled, speed_scale, pr
         # A short observation is not a latency probe for the later descent.
         # On ID21 a 2.9665 s entry left a 209 mm descent unsplit and the
         # following approach returned 255. Bound long legs from the outset.
-        print(f'按件预检启用短分段，抓取净空下降和试提后抬升每段最多 {1000 * PICK_VERTICAL_LEG_M:g} mm。', flush=True)
+        arm.continuous_paths = True
+        print(f'按件预检，直线连续执行。下降和抬升每 {1000 * PICK_VERTICAL_LEG_M:g} mm 内设检查点，'
+              '同速直线中间点不等停稳。', flush=True)
         seed = arm.read_joint_angles()
         report, selections = _search_orders(*args, per_item=True, short_legs=True)
         arm._check_start(start, seed)
+        report['continuous_paths'] = True
         return report, selections
 
     # The standalone full preview can still compare the original route
@@ -574,24 +580,13 @@ def _search_orders(arm, start, configs, observations, canceled, speed_scale, pro
 
 def _preview_entry_and_kinematics(arm, steps, count):
     """Read-only planning only. No nominal check substitutes for a measured motion preview."""
-    if not _planning_only(arm) or not 0 < count <= len(steps):
+    if not _planning_only(arm) or type(count) is not int or not 0 < count <= len(steps):
         raise ArmError('INVALID_BATCH_PREVIEW')
-    before, _ = arm.read_settled_pose()
-    seed = arm.read_joint_angles()
-    # Close the controller preview at the end of the actual entry path.
-    entry = arm.preview_cartesian_chain(steps[:count])
-    if not entry or len(entry) != count:
+    print(f'正在检查整轮 {len(steps)} 段的运动学，通过后对起始 {count} 段执行控制器预检。', flush=True)
+    full = arm.preview_cartesian_chain(steps, firmware_prefix_count=count)
+    if not full or len(full) != len(steps):
         raise ArmError('CONTROLLER_PREVIEW_INCOMPLETE')
-    arm._check_start(before, seed)
-    print(f'首件起始路径已通过控制器预检，正在检查整轮 {len(steps)} 段的运动学。', flush=True)
-    try:
-        # Re-seed from measured joints, not a rounded virtual endpoint.
-        full = arm._continuous_chain(before, seed, steps, live=False)
-    finally:
-        arm._check_start(before, seed)
-    if len(full) != len(steps):
-        raise ArmError('CONTROLLER_PREVIEW_INCOMPLETE')
-    return entry + [dict(row, step_index=i) for i, row in enumerate(full[count:], count)]
+    return full
 
 
 def preview_candidate(arm, steps, rejected, *, watch_latency=False, failed_prefix=None, entry_count=None):
@@ -600,6 +595,8 @@ def preview_candidate(arm, steps, rejected, *, watch_latency=False, failed_prefi
     No successes or firmware responses are reused. Per-item mode checks full
     kinematics plus the initial route. Each live chain is checked separately.
     """
+    if entry_count is not None and (watch_latency or failed_prefix or not _planning_only(arm)):
+        raise ArmError('INVALID_BATCH_PREVIEW')
     keys = tuple((label, pose.tobytes(), speed, acc) for label, pose, speed, acc in steps)
     if failed_prefix and keys[:len(failed_prefix)] == failed_prefix:
         raise ArmError('BATCH_PREVIEW_UNCHANGED', '短分段无法改变预检失败的路径，已停止')
@@ -668,9 +665,9 @@ def check_batch_routes(arm, start, configs, observations, canceled, *, speed_sca
             options, styles = observation_options[key]
             grasp_options = 2 if flow.config.grasp.symmetric_180 else 1
             path_index, flip = divmod(choices[marker_id], grasp_options)
-            # Only the first cycle starts from the measured controller state.
-            # Check the same samples that the actual observation move will check.
-            if flow is flows[0]:
+            # Per-item preview checks the first segment from measured joints
+            # in the same sampled IK/FK pass as the rest of the nominal route.
+            if flow is flows[0] and not per_item:
                 while path_index < len(options) and path_index not in checked_first_paths:
                     if canceled():
                         raise ArmError('JOB_CANCELED')
@@ -744,12 +741,23 @@ def check_batch_routes(arm, start, configs, observations, canceled, *, speed_sca
                                             watch_latency=watch_latency, failed_prefix=failed_prefix,
                                             entry_count=count if per_item else None)
         except ArmError as error:
-            if error.code != 'CONTROLLER_PREVIEW_REJECTED':
+            sampled_limit = (per_item and error.code == 'TCP_LIMIT'
+                             and getattr(error, 'step_index', None) == 0
+                             and getattr(error, 'failed_sample', 0) > 0)
+            if error.code != 'CONTROLLER_PREVIEW_REJECTED' and not sampled_limit:
                 raise
             last_error = error
             arm._idle(ready=True)
             marker_id = owners[error.step_index]
-            if (getattr(error, 'check_result', None) == 24 and rate_indices[marker_id] < len(rate_scales) - 1
+            failed_stage = steps[error.step_index][0].rsplit(' ', 1)[-1]
+            # Changing the grasp flip cannot repair an identical camera leg.
+            # Retain both choices for every stage that depends on the flip.
+            if (per_item and failed_stage in ('observation', 'pregrasp_transfer')
+                    and getattr(error, 'check_result', None) != 24):
+                failed_cfg = next(c for c in configs if c.vision.marker_id == marker_id)
+                n = 2 if failed_cfg.grasp.symmetric_180 else 1
+                choices[marker_id] = (choices[marker_id] // n + 1) * n
+            elif (getattr(error, 'check_result', None) == 24 and rate_indices[marker_id] < len(rate_scales) - 1
                     and not steps[error.step_index][0].endswith('release_height')):
                 rate_indices[marker_id] += 1
                 rate = speed_scale * rate_scales[rate_indices[marker_id]]

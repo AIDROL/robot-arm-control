@@ -48,7 +48,7 @@ def test_blocked_order_cycle_bad_scan_and_fixed_obstruction():
 @pytest.mark.parametrize('failure', ['carrying', 'unfinished', 'closed', 'canceled', 'preview', 'drift', None])
 def test_park_is_checked_from_release_and_only_when_empty(failure):
     cfg = offline_config()
-    arm = Mock(supervised=True, carrying=failure == 'carrying')
+    arm = Mock(supervised=True, continuous_paths=False, carrying=failure == 'carrying')
     flow = PickPlace(cfg, arm, None, lambda _: None, canceled=lambda: failure == 'canceled', auto_once=True)
     flow.motion_completed = failure != 'unfinished'
     arm.gripper_status.return_value = dict(state='stopped', fault=0, position_mm=0 if failure == 'closed' else cfg.gripper.open_mm)
