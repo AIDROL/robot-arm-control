@@ -73,6 +73,38 @@ def test_second_branch_change_in_one_leg_does_not_trigger_another_refinement(bra
     sdk.set_position.assert_not_called()
 
 
+@pytest.mark.parametrize('axis', [0, 2, 4, 6])
+@pytest.mark.parametrize('sign', [1., -1.])
+def test_recover_only_principal_angles_of_multiturn_joints(branch, axis, sign):
+    arm, _, _, _ = branch
+    prior = sign * np.eye(7)[axis] * (np.pi - .005)
+    raw = -prior
+    q = arm._continuous_ik_angles(prior, raw)
+    assert (q - prior)[axis] == pytest.approx(sign * .01)
+    arm.sdk.is_joint_limit = lambda angles, **kw: (0, bool(abs(angles[axis]) > np.pi))
+    with pytest.raises(ArmError, match='JOINT_LIMIT'):
+        arm._continuous_ik_angles(prior, raw)
+
+
+@pytest.mark.parametrize('count', [2, 4])
+def test_adaptive_chain_can_refine_separate_intervals(branch, count):
+    arm, start, goal, events = branch
+    arm.continuous_paths = True
+    motion = arm.config.motion.model_copy(update={'adaptive_observation': True})
+    arm.config = arm.config.model_copy(update={'motion': motion})
+    goal[0, 3] += .004*(count-1)
+    arm.sdk.get_inverse_kinematics.side_effect = [
+        (0, [.12*i + x] + [0.] * 6) for i in range(count) for x in (.6, .06, .12)]
+    if count == 2:
+        assert arm.check_path([start, goal])[0] == pytest.approx(.24)
+    else:
+        with pytest.raises(ArmError, match='IK_BRANCH_CHANGE'):
+            arm.check_path([start, goal])
+        assert arm.sdk.get_inverse_kinematics.call_count == 10
+    assert sum(e['event'] == 'ik_seed_refinement' for e in events) == min(3, count)
+    arm.sdk.set_position.assert_not_called()
+
+
 @pytest.mark.parametrize('fault, code, attempts', [
     ('original_span', 'IK_BRANCH_CHANGE', 3),
     ('second_half', 'IK_BRANCH_CHANGE', 3),

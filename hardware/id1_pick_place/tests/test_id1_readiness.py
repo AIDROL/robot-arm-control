@@ -49,6 +49,51 @@ def use_synthetic_site(monkeypatch, synthetic_site):
     monkeypatch.setattr(id1_task, "CALIBRATION", local / "calibration-tcp172.yaml")
 
 
+def bench_job(marker_id):
+    data = yaml.safe_load((id1_task.ROOT / "task-id1.yaml").read_text())
+    data.update(marker_id=marker_id, motion_speed_limit_mm_s=40., clearance_transit_mm_s=20.,
+                adaptive_observation=True, combine_transfer_motion=True, wrist_speed_deg_s=10.)
+    data['profile'].update(coarse_mm_s=15., fine_mm_s=5., observation_mm_s=40., transfer_mm_s=40.,
+                           lift_mm_s=20., grasp_clearance_mm_s=20., retreat_mm_s=40.,
+                           approach_mm_s=5., trial_mm_s=5., lift_acceleration_mm_s2=30.)
+    return id1_task.Job.model_validate(data)
+
+
+@pytest.mark.parametrize('marker_id', [21, 1, 22, 4, 2])
+@pytest.mark.parametrize('factor', [1., .5])
+def test_fast_z_changes_only_three_upper_rates_and_respects_retiming(tmp_path, marker_id, factor):
+    normal = bench_job(marker_id)
+    fast = id1_task.fast_z_job(normal)
+    expected = normal.model_dump()
+    if marker_id != 2:
+        expected['clearance_transit_mm_s'] = 30.
+        expected['profile'].update(lift_mm_s=30., grasp_clearance_mm_s=30.)
+    assert fast.model_dump() == expected and normal.profile.lift_mm_s == 20.
+    job = id1_task.apply_validated_rate(fast, factor)
+    cfg, _, _ = id1_task.prepare(job, job.source.manual_xy, tmp_path)
+    p = cfg.motion.pregrasp_profiles.conservative
+    target = (20. if marker_id == 2 else 30.) * factor
+    assert p.lift_mm_s == cfg.motion.clearance_transit_mm_s == target
+    assert cfg.motion.grasp_clearance_m_s == pytest.approx(target / 1000)
+    assert cfg.motion.speed_mm_s == 40. and cfg.motion.release_speed_mm_s == 5.
+
+
+@pytest.mark.parametrize('override', [{'motion_speed_limit_mm_s': 25.}, {'clearance_transit_mm_s': 10.},
+                                      {'marker_id': 5}])
+def test_fast_z_rejects_unexpected_base_job(override):
+    with pytest.raises(ValueError):
+        id1_task.fast_z_job(bench_job(21).model_copy(update=override))
+
+
+@pytest.mark.parametrize('command', ['run', 'locate', 'check --task task-id1.yaml',
+                                      'plan --smooth --transit-only --speed-scale 3'])
+def test_fast_z_requires_packaged_batch_before_devices(monkeypatch, command):
+    monkeypatch.setattr(id1_task, 'run_michelson', Mock(side_effect=AssertionError))
+    monkeypatch.setattr(id1_task, 'log_directory', Mock(side_effect=AssertionError))
+    with pytest.raises(SystemExit):
+        id1_task.main([*command.split(), '--fast-z'])
+
+
 @pytest.mark.parametrize(
     ("ceiling", "transfer_speed", "expected_error"),
     [
@@ -124,6 +169,7 @@ def test_run_checks_settled_controller_before_localization(
     assert publisher.called is (ready and preview)
     assert not sdk.commands
     if ready:
+        assert engine.call_args.kwargs == {}
         assert ("--confirm-grasp-only" in engine.call_args.args[0]) == (not step_by_step and not auto)
         assert ("--auto-once" in engine.call_args.args[0]) == auto
         assert ("--planned-short-legs" in engine.call_args.args[0]) == (len(planned_pickup or ()) == 5)
@@ -140,6 +186,39 @@ def test_run_checks_settled_controller_before_localization(
             assert publisher.call_args.args[:2] == (next(tmp_path.glob("logs/*-run")) / "preview", "hik")
     else:
         assert report["error_code"] == "ROBOT_STATE_UNSAFE"
+
+
+@pytest.mark.parametrize("fault", [None, "preview", "missing_start_context", "missing_scan",
+                                   "yaw", "style", "short_legs", "not_ready"])
+def test_direct_engine_requires_confirmed_batch_context(monkeypatch, tmp_path, fault):
+    job = id1_task.ROOT / "config/site/profiles/C02/batch/task-id01.json"
+    monkeypatch.setattr(id1_task, "ROOT", tmp_path)
+    engine = Mock(return_value=0)
+    check = Mock(return_value=fault != "not_ready")
+    monkeypatch.setattr(id1_task, "check_controller", check)
+    monkeypatch.setattr(id1_task, "locate", Mock(side_effect=AssertionError))
+    monkeypatch.setattr("arm.cli.main", engine)
+    preview = Mock(return_value=nullcontext())
+    monkeypatch.setattr("arm.preview.isolated_hik_preview", preview)
+    args = ["run", "--task", str(job)]
+    if fault == "preview":
+        args.append("--preview")
+    plan = (np.nan if fault == "yaw" else 0., False, 1.,
+            "" if fault == "style" else "current/direct/1", fault != "short_legs")
+    row = {"marker_id": 1, "xy_mm": [430., -292.], "yaw_deg": 10.}
+    result = id1_task.main(args, initial_observation=None if fault == "missing_scan" else row,
+                           planned_pickup=plan, batch_auto_once=fault != "missing_start_context", batch_direct=True)
+    if fault not in (None, "preview"):
+        assert result == 1
+        engine.assert_not_called()
+        if fault != "not_ready":
+            check.assert_not_called()
+        return
+    assert result == 0 and preview.called == (fault == "preview")
+    engine.assert_called_once()
+    assert engine.call_args.kwargs == {"direct": True}
+    assert {"--planned-short-legs", "--auto-once", "--supervised"} <= set(engine.call_args.args[0])
+    assert "--direct" not in engine.call_args.args[0]
 
 
 @pytest.mark.parametrize("camera", ["hik", "d435"])

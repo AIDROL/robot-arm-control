@@ -1,4 +1,6 @@
 """Replay slow check-only replies on a planning connection with no write authority."""
+from contextlib import nullcontext
+import json
 from unittest.mock import Mock
 
 import numpy as np
@@ -47,6 +49,50 @@ def planning(monkeypatch):
     yield args, calls
     assert not arm.sdk.commands and not arm.activated and not arm.gripper_activated
     assert all(c.kwargs['only_check_type'] in (1, 2, 3) for c in arm.sdk.set_position.call_args_list)
+
+
+@pytest.mark.parametrize('case', ['success', 'failure', 'writable', 'existing_profiler'])
+def test_preview_sdk_timing_only_samples_read_only_requests(planning, case):
+    import sys
+    args, _ = planning
+    arm, start = args[:2]
+    events = []
+    arm.emit = events.append
+    if case == 'writable':
+        arm.authorize = lambda: None
+
+    def wait_until_not_pause():
+        pass
+
+    def recv_modbus_response():
+        return int(case == 'failure')
+
+    def request(*args, **kwargs):
+        wait_until_not_pause()
+        return recv_modbus_response()
+
+    arm.sdk.set_position.side_effect = request
+    original = sys.getprofile()
+    profiler = (lambda *a: None) if case == 'existing_profiler' else original
+    try:
+        sys.setprofile(profiler)
+        steps = [('observation', start, .02, .03)]
+        if case == 'failure':
+            arm.sdk.only_check_result = 255
+            with pytest.raises(ArmError, match='check_result=255'):
+                arm.preview_cartesian_chain(steps)
+        else:
+            arm.preview_cartesian_chain(steps)
+        assert sys.getprofile() is profiler
+    finally:
+        sys.setprofile(original)
+    arm.sdk.set_position.assert_called_once()
+    row, = [e for e in events if e['event'] in ('controller_preview_checked', 'controller_preview_failed')]
+    if case in ('writable', 'existing_profiler') or original is not None:
+        assert 'sdk_timing' not in row
+    else:
+        assert row['sdk_timing']['recv_modbus_response']['calls'] == 1
+        assert row['sdk_timing']['wait_until_not_pause']['seconds'] >= 0.
 
 
 @pytest.mark.parametrize('cause', ['fast', 'slow', 'late_255', 'twice', 'vendor', 'early_255',
@@ -302,6 +348,163 @@ def test_per_item_tcp_limit_only_replaces_rejected_observation(planning, monkeyp
         arm.sdk.set_position.assert_not_called()
     assert attempts == pytest.approx([-.045] if limit == 'seed' else [-.045, .045])
     arm.check_path.assert_not_called()
+
+
+@pytest.fixture
+def direct_planner(planning):
+    args, _ = planning
+    arm = args[0]
+    arm.sdk.self_collision_params = [1, 9, [0.] * 6]
+    arm.sdk.collision_sensitivity = 3
+    arm.report_time = arm.clock()
+    # Run the real sampler against a deterministic IK/FK pair.
+    del arm._continuous_chain
+    ik = arm.sdk.get_inverse_kinematics = Mock(return_value=(0, arm.read_joint_angles().tolist()))
+    arm.sdk.get_forward_kinematics = Mock(side_effect=lambda *a, **kw: (0, ik.call_args.args[0]))
+    arm.sdk.set_position.side_effect = AssertionError('unexpected check-only or motion')
+    yield args
+    assert not arm.direct_planning
+
+
+def test_direct_order_checks_the_whole_path_without_entry_rehearsal(direct_planner, capsys, monkeypatch, tmp_path):
+    arm, _, configs, obs, _, speed, problem, scene = direct_planner
+    monkeypatch.setattr(id1_task, 'log_directory', lambda _: tmp_path)
+    monkeypatch.setattr(id1_task, 'prepare', lambda *a: (configs[0], None, None))
+    monkeypatch.setattr(id1_task, 'controller_lock', lambda _: nullcontext())
+    monkeypatch.setattr(id1_task.XArm, 'connect', Mock(return_value=arm))
+    arm.disconnect = Mock()
+    arm.gripper_status = Mock(return_value={'state': 'stopped', 'fault': 0})
+    selected = id1_task.preplan_batch([Mock(marker_id=1)], obs, speed_scale=speed, measured=True,
+                                      m02_scene=(problem, scene), per_item=True, direct=True)
+    arm.disconnect.assert_called_once()
+    report = json.loads((tmp_path/'plan.json').read_text())
+    events = [json.loads(line) for line in (tmp_path/'controller-preview.jsonl').read_text().splitlines()]
+    assert [e['event'] for e in events] == ['direct_batch_started', 'direct_batch_planned']
+    assert report['batch_mode'] == 'direct'
+    assert report['status'] == 'kinematics_checked' and report['controller_steps'] == 0
+    assert report['entry_tcp_steps'] == 2 and list(selected) == [1]
+    rows = report['segments']
+    assert rows[-1]['stage'] == 'park'
+    assert all(row['static_tcp_queried'] for row in rows[:2])
+    assert all('only_check_type' not in row and 'check_seconds' not in row for row in rows)
+    assert arm.sdk.get_inverse_kinematics.call_count == sum(row['samples'] for row in rows)
+    arm.sdk.set_position.assert_not_called()
+    assert '执行控制器预检' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_id21_three_leg_entry_and_102_step_plan(direct_planner, direct):
+    # 20261215T151754Z: mode 3 returned 255 after 8.0021 s at the second waypoint.
+    arm, start = direct_planner[:2]
+    arm.continuous_paths = True
+    arm.sdk.pose[:3] = [-130.148, -326.530, 400.07]
+    start = arm.read_tcp_pose()
+    steps = []
+    for i in range(102):
+        p = start.copy()
+        p[:3, 3] += min(i + 1, 3) * (np.array([-.013693, -.269843, .40007]) - start[:3, 3]) / 2.
+        turn = 42.866 * min(i + 1, 3)
+        p[:3, :3] = start[:3, :3] @ Rotation.from_euler('z', turn, degrees=True).as_matrix()
+        steps.append(('ID 21 observation' if i < 3 else 'park', p, .04, .03))
+    def reply(*pose, **kw):
+        if kw['only_check_type'] == 3:
+            arm.pause(8.0021)
+            arm.sdk.only_check_result = 255
+            return 1
+        return 0
+    arm.sdk.set_position.side_effect = reply
+    if direct:
+        rows = id1_task.preview_candidate(arm, steps, {}, entry_count=3, direct=True)
+        assert len(rows) == 102 and [s['step_index'] for s in rows] == list(range(102))
+        assert all(row['static_tcp_queried'] for row in rows[:3])
+        assert arm.sdk.get_forward_kinematics.call_count == sum(s['samples'] for s in rows)
+        arm.sdk.set_position.assert_not_called()
+    else:
+        with pytest.raises(ArmError, match='check_result=255') as error:
+            id1_task.preview_candidate(arm, steps, {}, entry_count=3)
+        assert error.value.preview_failure['xyz_mm'] == [-13.693, -269.843, 400.07]
+        assert error.value.preview_failure['check_seconds'] == 8.0021
+        assert [c.kwargs['only_check_type'] for c in arm.sdk.set_position.call_args_list] == [1, 3]
+
+
+@pytest.mark.parametrize('index,value,reason', [(2, .1, 'SPEED_LIMIT'), (3, np.nan, 'ACCELERATION_LIMIT')])
+def test_direct_batch_checks_rates_through_park(direct_planner, monkeypatch, index, value, reason):
+    def invalid_park(flow, pose):
+        step = ['park', pose, .04, .03]
+        step[index] = value
+        return [tuple(step)]
+    monkeypatch.setattr(PickPlace, 'park_steps', invalid_park)
+    with pytest.raises(ArmError, match=reason):
+        id1_task.plan_m02_orders(*direct_planner, per_item=True, direct=True)
+    direct_planner[0].sdk.set_position.assert_not_called()
+
+
+@pytest.mark.parametrize('limit', ['second_leg', 'all', 'seed'])
+def test_direct_checks_even_later_entry_samples_and_requires_an_alternate(direct_planner, monkeypatch, limit):
+    arm, start = direct_planner[:2]
+    def options(flow, current, xy):
+        for sign, label in [(-1, 'left'), (1, 'right')]:
+            path = [current]
+            for dx in (.02, .04, .06):
+                p = current.copy()
+                p[0, 3] += sign * dx
+                path.append(p)
+            yield path, label
+    monkeypatch.setattr(PickPlace, '_observation_options', options)
+    def tcp_limit(pose, **kw):
+        dx = pose[0] - start[0, 3] * 1000.
+        return 0, bool(limit == 'seed' or (25. < abs(dx) < 40. and (dx < 0 or limit == 'all')))
+    arm.sdk.is_tcp_limit = tcp_limit
+    if limit == 'second_leg':
+        report, selected = id1_task.plan_m02_orders(*direct_planner, per_item=True, direct=True)
+        assert report['entry_tcp_steps'] == 3 and selected[1][3] == 'right'
+    else:
+        with pytest.raises(ArmError, match='^TCP_LIMIT' if limit == 'seed' else 'BATCH_NO_VALID_ROUTE.*TCP_LIMIT'):
+            id1_task.plan_m02_orders(*direct_planner, per_item=True, direct=True)
+    arm.sdk.set_position.assert_not_called()
+
+
+@pytest.mark.parametrize('case,reason', [
+    ('writable', 'INVALID_BATCH_PREVIEW'), ('no_entry', 'INVALID_BATCH_PREVIEW'),
+    ('not_per_item', 'INVALID_BATCH_PREVIEW'), ('canceled', 'JOB_CANCELED'),
+    ('no_protection', 'SELF_COLLISION_CHECK_UNAVAILABLE'), ('changed', 'SELF_COLLISION_CHECK_UNAVAILABLE'),
+    ('late_fk', 'IK_FK_MISMATCH'), ('drift', 'CONTROLLER_PREVIEW_POSITION_CHANGED'),
+    ('missing_limit', 'DIRECT_PLAN_INCOMPLETE'), ('partial', 'DIRECT_PLAN_INCOMPLETE'),
+])
+def test_direct_batch_does_not_authorize_an_unverified_path(direct_planner, case, reason):
+    arm, start = direct_planner[:2]
+    if case == 'writable':
+        arm.authorize = lambda: None
+    if case == 'no_protection':
+        arm.sdk.self_collision_params[0] = 0
+    if case == 'canceled':
+        arm.chain_canceled = lambda: True
+    solve = arm._continuous_chain
+    def inject(origin, seed, steps, **kw):
+        if case == 'late_fk':
+            assert steps[-1][0] == 'park'
+            count = sum(len(list(arm._segment_samples(a, b[1])))
+                        for a, b in zip([origin, *(s[1] for s in steps[:-1])], steps))
+            fk = arm.sdk.get_forward_kinematics
+            valid = fk.side_effect
+            fk.side_effect = lambda *a, **k: (0, [0.]*6) if fk.call_count == count else valid(*a, **k)
+        rows = solve(origin, seed, steps, **kw)
+        if case == 'changed':
+            arm.sdk.collision_sensitivity = 4
+        if case == 'drift':
+            arm.sdk.j7 += .01
+        if case == 'missing_limit':
+            rows[1]['static_tcp_queried'] = False
+        if case == 'partial':
+            return rows[:-1]
+        return rows
+    arm._continuous_chain = inject
+    with pytest.raises(ArmError, match=reason):
+        if case == 'no_entry':
+            id1_task.preview_candidate(arm, [('park', start, .04, .03)], {}, direct=True)
+        else:
+            id1_task.plan_m02_orders(*direct_planner, per_item=case != 'not_per_item', direct=True)
+    arm.sdk.set_position.assert_not_called()
 
 
 def test_per_item_255_aborts_without_replaying_short_entry(planning):

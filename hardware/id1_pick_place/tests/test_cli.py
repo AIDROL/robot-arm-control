@@ -90,6 +90,61 @@ def test_automatic_confirmation_modes_require_supervised_pick_place(argv):
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize('missing', ['--authorize-arm', '--authorize-gripper', '--auto-once',
+                                    '--planned-short-legs', '--supervised'])
+def test_direct_requires_authorized_batch_before_connection(monkeypatch, tmp_path, missing):
+    from arm import cli
+
+    monkeypatch.setattr(cli.XArm, 'connect', lambda *a, **kw: pytest.fail('opened hardware'))
+    args = ['pick-place', '--supervised', '--authorize-arm', '--authorize-gripper', '--auto-once',
+            '--planned-short-legs', '--planned-observation-style=current/direct/0',
+            '--planned-observation-yaw=0', '--logs', str(tmp_path)]
+    args.remove(missing)
+    with pytest.raises(SystemExit) as error:
+        cli.main(args, direct=True)
+    assert error.value.code == 2 and not list(tmp_path.iterdir())
+
+
+def _trace_direct_plans(monkeypatch, arm, fault):
+    """Count real sampled solves separately from the live path checks in OfflineSDK."""
+    from unittest.mock import Mock
+    from arm.geometry import ArmError
+
+    arm.sdk.self_collision_params = [int(fault != 'timing_no_collision'), 9, [0.] * 6]
+    arm.sdk.collision_sensitivity = 3
+    arm.report_time = arm.clock()
+    advance = arm.pause
+
+    def advance_with_report(seconds):
+        advance(seconds)
+        arm.report_time = arm.clock()
+
+    monkeypatch.setattr(arm, 'pause', advance_with_report)
+    position = Mock(wraps=arm.sdk.set_position)
+    monkeypatch.setattr(arm.sdk, 'set_position', position)
+    ik = Mock(wraps=arm.sdk.get_inverse_kinematics)
+    fk = Mock(wraps=arm.sdk.get_forward_kinematics)
+    monkeypatch.setattr(arm.sdk, 'get_inverse_kinematics', ik)
+    monkeypatch.setattr(arm.sdk, 'get_forward_kinematics', fk)
+    solve = arm._continuous_chain
+    plans = []
+    failed_at = []
+
+    def sampled_chain(start, joints, steps, *, live, **options):
+        if live:
+            return solve(start, joints, steps, live=True)
+        if arm.carrying and steps[0][0] == 'lift' and fault == 'timing_held_ik':
+            failed_at.append(position.call_count)
+            raise ArmError('IK_FK_MISMATCH')
+        before_ik, before_fk = ik.call_count, fk.call_count
+        rows = solve(start, joints, steps, live=False, **options)
+        plans.append((arm.carrying, steps, rows, ik.call_count - before_ik, fk.call_count - before_fk))
+        return rows
+
+    monkeypatch.setattr(arm, '_continuous_chain', sampled_chain)
+    return position, plans, failed_at
+
+
 @pytest.mark.parametrize(('mode', 'fault'), [
     ('auto_once', None),
     ('auto_once', 'hold'),
@@ -109,6 +164,10 @@ def test_automatic_confirmation_modes_require_supervised_pick_place(argv):
     ('auto_once', 'timing_held_255'),
     ('auto_once', 'timing_short'),
     ('auto_once', 'timing_line_error'),
+    ('direct', 'timing_short'),
+    ('direct', 'timing_line_error'),
+    ('direct', 'timing_held_ik'),
+    ('direct', 'timing_no_collision'),
     ('step_by_step', None),
     ('grasp_only', None),
     ('grasp_only', 'preview'),
@@ -147,6 +206,7 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
     })
     if fault == 'clearance_transit':
         cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'clearance_transit_mm_s': 40.})})
+    direct = mode == 'direct'
     timing = (fault or '').startswith('timing_')
     refined = timing or fault in ('refined_speed_limit', 'refined_persistent_speed_limit', 'refined_kinematic_limit', 'refined_capped', 'refined_entry')
     if refined:
@@ -162,8 +222,10 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
             }),
             'vision': cfg.vision.model_copy(update={'marker_selection': 'specified_id', 'marker_id': 22}),
         })
-        if fault in ('timing_short', 'timing_line_error'):
+        if direct or fault in ('timing_short', 'timing_line_error'):
             cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'pregrasp_clearance_mm': 40.})})
+        if direct:
+            cfg = cfg.model_copy(update={'motion': cfg.motion.model_copy(update={'adaptive_observation': True})})
     arm, camera = replay(cfg, object_pose=marker_pose([.31, .195, .06], np.deg2rad(32.3)))
     checked_descent_speeds = []
     if refined:
@@ -213,7 +275,9 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
             return 0
 
         monkeypatch.setattr(arm.sdk, 'set_position', set_position)
-    if timing:
+    if direct:
+        position, plans, failed_at = _trace_direct_plans(monkeypatch, arm, fault)
+    elif timing:
         # ID01 2026-12-15. Feed elapsed times to the real preview code via
         # the replay clock. A transfer error before or after closing is fatal.
         durations = dict(grasp_clearance=.5616, grasp_approach=2.4518, trial_lift=3.8086,
@@ -314,13 +378,15 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
         monkeypatch.setattr(cli.PickPlace, '_place_path', reject_path)
 
     args = ['pick-place', '--supervised', '--authorize-arm', '--authorize-gripper', '--logs', str(tmp_path)]
-    if mode == 'auto_once':
+    if mode in ('auto_once', 'direct'):
         args.append('--auto-once')
     elif mode == 'grasp_only':
         args.append('--confirm-grasp-only')
     if refined:
         args.append('--planned-observation-yaw=0')
-    if fault in ('timing_short', 'timing_line_error'):
+    if direct:
+        args.extend(['--planned-observation-style=current/direct/0', '--planned-short-legs'])
+    elif fault in ('timing_short', 'timing_line_error'):
         args.extend(['--planned-observation-style=fixed', '--planned-short-legs'])
     if fault == 'preview':
         monkeypatch.setattr(camera, 'preview_rgb', lambda: None, raising=False)
@@ -330,7 +396,8 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
     succeeds = fault in (None, 'camera_startup_retry', 'preview', 'clearance_transit', 'blank_input',
                          'refined_speed_limit', 'refined_capped', 'refined_entry', 'timing_recovers',
                          'timing_slow_twice', 'timing_short')
-    assert cli.main(args) == (0 if succeeds else 1)
+    code = cli.main(args, direct=True) if direct else cli.main(args)
+    assert code == (0 if succeeds else 1)
     if fault == 'preview':
         publisher.assert_called_once()
         assert publisher.call_args.args[:2] == (tmp_path / 'preview', 'd435')
@@ -347,7 +414,43 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
         assert ended['release_height']['speed_m_s'] == pytest.approx(.004)
         distance = ended['grasp_clearance']['actual_tcp_m'][2][3] - ended['grasp_approach']['actual_tcp_m'][2][3]
         assert distance == pytest.approx(cfg.motion.pregrasp_clearance_m)
-    if timing:
+    if direct:
+        assert all('only_check_type' not in call.kwargs for call in position.call_args_list)
+        if fault == 'timing_no_collision':
+            assert result['error_code'] == 'SELF_COLLISION_CHECK_UNAVAILABLE'
+            assert not arm.sdk.commands and not position.called
+            return
+        assert result['direct'] is True
+        assert not any(e['event'].startswith('controller_preview_') for e in events)
+        planned = [e for e in events if e['event'] == 'direct_path_planned']
+        assert planned and all(e['controller_steps'] == 0 for e in planned)
+        assert [(e['first_segment'], e['kinematic_steps'], e['carrying']) for e in planned] == [
+            (steps[0][0], len(steps), carrying) for carrying, steps, *_ in plans]
+        for _, steps, rows, ik_count, fk_count in plans:
+            assert [r['stage'] for r in rows] == [s[0] for s in steps]
+            assert all(r['samples'] > 0 for r in rows)
+            assert ik_count == fk_count == sum(r['samples'] for r in rows)
+        if fault == 'timing_held_ik':
+            assert result['error_code'] == 'IK_FK_MISMATCH'
+            assert result['object_gripped'] and result['lift_completed'] and result['stop_confirmed']
+            assert failed_at == [position.call_count]
+            assert arm.sdk.commands[-1] == ('set_state', 4)
+            assert not any(e['event'] == 'started' and e['stage'] in ('lift', 'transfer', 'release')
+                           for e in events)
+            assert not any(e['first_segment'] == 'lift' for e in planned)
+        else:
+            assert [e['first_segment'] for e in planned][-2:] == ['grasp_clearance', 'lift']
+            assert [carrying for carrying, *_ in plans[-2:]] == [False, True]
+            placement, = [e for e in events if e['stage'] == 'plan_placement' and e['event'] == 'ended']
+            assert len(placement['raised_joints_rad']) == 7
+            np.testing.assert_allclose(planned[-1]['measured_start_joints_rad'], placement['raised_joints_rad'])
+            previews = [steps for _, steps, *_ in plans[-2:]]
+            # This synthetic fixture has a 490 mm transfer height and four lift legs.
+            tail = ['lift'] * 4 + ['transfer'] * 2 + ['lower'] * 2 + ['release_height', 'retreat']
+            pickup = ['grasp_clearance'] * 2 + ['grasp_approach', 'trial_lift']
+            assert [s[0] for s in previews[0]] == pickup + tail
+            assert [s[0] for s in previews[1]] == tail
+    elif timing:
         slow = [e for e in events if e.get('event') == 'controller_preview_slow']
         if fault == 'timing_255':
             assert not slow
@@ -372,8 +475,10 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
             move_event = actual[0]
             sent = [*move_event['through_tcp_m'], move_event['target_tcp_m']]
             np.testing.assert_allclose(sent, [s[1] for s in checked])
-            for _, _, rate, acc, _ in checked:
-                assert (move_event['speed_m_s'], move_event['acceleration_m_s2']) == (rate, acc)
+            for step in checked:
+                assert (move_event['speed_m_s'], move_event['acceleration_m_s2']) == step[2:4]
+    elif fault == 'timing_held_ik':
+        assert '可能仍在夹持' in result['operator_warning']
     elif timing:
         started = [e['stage'] for e in events if e.get('event') == 'started']
         if fault in ('timing_255', 'timing_held_255'):
@@ -436,7 +541,7 @@ def test_pick_place_confirmation_modes_use_real_checks(monkeypatch, tmp_path, re
             assert result['error_code'] == ('START_POSE_CHANGED' if fault == 'pose_changed' else 'MOTION_UNAUTHORIZED')
             assert not any(row.get('stage') == 'close' for row in events)
             assert arm.sdk.pose[2] == pytest.approx(400.)
-    if mode == 'auto_once':
+    if mode in ('auto_once', 'direct'):
         assert result['operator_confirmation_skipped']
     if mode != 'step_by_step':
         assert result['verification_method'] == 'g2_hold_after_trial_lift'

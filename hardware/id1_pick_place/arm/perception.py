@@ -1,5 +1,5 @@
 """ArUco and RGB-D metrology in the D435 optical frame and arm Base frame."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from numbers import Real
 from time import monotonic, time
@@ -67,6 +67,7 @@ class MarkerDetection:
     marker_id: int
     corners_px: np.ndarray
     center_px: np.ndarray
+    wide_window: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,8 @@ class DepthFusionResult:
     mad_m: tuple[float, ...]
     inlier_fractions: tuple[float, ...]
     temporal_range_m: float
+    # Use the exact corners that passed the depth checks for pose/stability.
+    detections: tuple[MarkerDetection, ...] = field(default=(), compare=False, repr=False)
 
 
 def _marker_center(quad):
@@ -241,26 +244,45 @@ class MarkerTracker:
         settings = cv2.aruco.DetectorParameters()
         settings.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.detector = cv2.aruco.ArucoDetector(aruco_dictionary, settings)
+        # On the D435 a ~100 px dim tag can disappear at the default 3/13/23
+        # pixel thresholds. Search larger neighborhoods on the SAME full image
+        # only when no code was decoded. Require exact data and border bits.
+        wide = cv2.aruco.DetectorParameters()
+        wide.adaptiveThreshWinSizeMin = 33
+        wide.adaptiveThreshWinSizeMax = 63
+        wide.adaptiveThreshWinSizeStep = 10
+        wide.adaptiveThreshConstant = 5.
+        wide.errorCorrectionRate = 0.
+        wide.maxErroneousBitsInBorderRate = 0.
+        wide.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        wide.cornerRefinementWinSize = 7
+        if hasattr(wide, 'relativeCornerRefinmentWinSize'):  # OpenCV binding spelling
+            wide.relativeCornerRefinmentWinSize = .5
+        self._wide_detector = cv2.aruco.ArucoDetector(aruco_dictionary, wide)
 
     @property
     def marker_id(self):
         return self._locked_id
 
-    def _detect(self, frame, expected=None):
+    def _detect(self, frame, expected=None, *, pregrasp=False):
         try:
             rgb = np.asarray(frame.rgb)
         except (AttributeError, TypeError, ValueError, OverflowError) as error:
             raise ArmError("INVALID_RGB_FRAME") from error
         if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8 or not rgb.size:
             raise ArmError("INVALID_RGB_FRAME")
-        corners, ids, _ = self.detector.detectMarkers(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+        if expected is None:
+            expected = self.marker_id if self.marker_id is not None else self.specified_id
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        corners, ids, _ = self.detector.detectMarkers(gray)
+        wide = pregrasp and expected is not None and (ids is None or not ids.size)
+        if wide:
+            corners, ids, _ = self._wide_detector.detectMarkers(gray)
         if ids is None or not ids.size:
             raise ArmError("MARKER_NOT_DETECTED")
         ids = ids.ravel()
         if self.mode == "auto_single" and len(ids) != 1:
             raise ArmError("MARKER_AMBIGUOUS", f"detected IDs {ids.tolist()}")
-        if expected is None:
-            expected = self.marker_id if self.marker_id is not None else self.specified_id
         matches = np.arange(len(ids)) if expected is None else np.flatnonzero(ids == expected)
         if not len(matches):
             code = "MARKER_ID_MISMATCH" if self.marker_id is not None or expected != self.specified_id else "MARKER_NOT_DETECTED"
@@ -272,12 +294,12 @@ class MarkerTracker:
         if (not np.isfinite(quad).all() or not cv2.isContourConvex(quad)
                 or abs(cv2.contourArea(quad)) < 4.):
             raise ArmError("INVALID_MARKER_CORNERS")
-        return MarkerDetection(int(ids[index]), quad, _marker_center(quad))
+        return MarkerDetection(int(ids[index]), quad, _marker_center(quad), wide)
 
     def detect(self, frame):
         """Decode a trusted acquisition frame using RGB and freshness metadata."""
         self._consume_frame(frame)
-        result = self._detect(frame)
+        result = self._detect(frame, pregrasp=True)
         self._locked_id = result.marker_id
         return result
 
@@ -325,12 +347,13 @@ class MarkerTracker:
         if not barrier_valid:
             raise ArmError("STALE_FRAME", "invalid settled barrier")
         medians, fractions, mads, inlier_fractions = [], [], [], []
+        detections = []
         marker_id = self.marker_id
         for index, frame in enumerate(frames):
             if index >= options.maximum_frames:
                 raise ArmError("TOO_MANY_DEPTH_FRAMES")
             self._consume_frame(frame, settled_at=settled_at)
-            detection = self._detect(frame, marker_id)
+            detection = self._detect(frame, marker_id, pregrasp=True)
             marker_id = detection.marker_id
             depth = _depth_array(frame, np.asarray(frame.rgb).shape[:2])
             x, y = np.rint(detection.center_px).astype(int)
@@ -364,13 +387,15 @@ class MarkerTracker:
             fractions.append(fraction)
             mads.append(mad)
             inlier_fractions.append(inlier_fraction)
+            detections.append(detection)
         if len(medians) < options.minimum_frames:
             raise ArmError("INSUFFICIENT_DEPTH_FRAMES")
         temporal_range = float(np.ptp(medians))
         if temporal_range > options.max_temporal_range_m:
             raise ArmError("INCONSISTENT_DEPTH", "temporal range exceeds limit")
         return DepthFusionResult(marker_id, float(np.median(medians)), len(medians),
-                                 tuple(fractions), tuple(mads), tuple(inlier_fractions), temporal_range)
+                                 tuple(fractions), tuple(mads), tuple(inlier_fractions), temporal_range,
+                                 tuple(detections))
 
     def estimate(self, frame, base_from_camera, coarse_xy, opts):
         max_tilt = opts.max_tilt_rad

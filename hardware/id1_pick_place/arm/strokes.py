@@ -38,13 +38,13 @@ def straight_stroke(start, points, *, measured=False):
     return True
 
 
-def path_radii(start, steps):
+def path_radii(start, steps, *, stop_at=None):
     """Return intermediate indices only. Never blend corners or turns in place."""
     radii = {}
     first = 0
     for i, (name, point, speed, acc) in enumerate(steps[:-1]):
         following, goal, rate, acceleration = steps[i + 1]
-        if (name.rsplit(' ', 1)[-1] in LINE_STAGES and name == following
+        if (i != stop_at and name.rsplit(' ', 1)[-1] in LINE_STAGES and name == following
                 and speed == rate and acc == acceleration
                 and straight_stroke(start, [s[1] for s in steps[first:i + 2]])):
             radii[i] = 0.

@@ -9,6 +9,9 @@ from .perception import DepthFusionOptions, MarkerObservation, rays
 from .visual_debug import project_pixel
 
 
+CENTER_FRAMES = 5
+
+
 @dataclass(frozen=True)
 class GraspTarget:
     marker_pose_base: np.ndarray
@@ -35,12 +38,17 @@ def select_target(arm, config, observation, sample):
     return horizontal, target
 
 
+def opposite_grasp(pose):
+    """Reverse both horizontal tool axes, preserving the pinch point and tool Z."""
+    alternate = pose.copy()
+    alternate[:3, :2] *= -1
+    return alternate
+
+
 def rotate_target(arm, config, target, emit, monitor, *, manual=False, confirm=None, flipped=None):
     options = [target.pregrasp_tcp]
     if config.grasp.symmetric_180:
-        alternate = target.pregrasp_tcp.copy()
-        alternate[:3, :2] *= -1
-        options.append(alternate)
+        options.append(opposite_grasp(target.pregrasp_tcp))
         if flipped is not None:
             options = [options[int(flipped)]]
     settled, chosen = arm.rotate_j7(options, emit, monitor, manual=manual, confirm=confirm)
@@ -54,12 +62,19 @@ def measure_marker(frames, tracker, sample, hand_eye, vision):
     options = DepthFusionOptions(minimum_m=limits.minimum_m, maximum_m=limits.maximum_m,
         roi_radius_px=3, minimum_pixels=limits.minimum_pixels, valid_fraction=limits.valid_fraction,
         max_mad_m=vision.center_depth_mad_mm / 1000., max_temporal_range_m=vision.center_depth_spread_mm / 1000.,
-        minimum_frames=5, maximum_frames=5, edge_margin_px=2., inlier_radius_m=vision.center_depth_mad_mm / 1000.,
+        minimum_frames=CENTER_FRAMES, maximum_frames=CENTER_FRAMES, edge_margin_px=2.,
+        inlier_radius_m=vision.center_depth_mad_mm / 1000.,
         minimum_inlier_fraction=.7)
-    quality = tracker.fuse_depth(frames, options, settled_at=sample[1])
-    frame = frames[-1]
-    detection = tracker._detect(frame, quality.marker_id)
-    centers = [tracker._detect(item, quality.marker_id).center_px for item in frames]
+    # Decode as frames arrive. A rejection stops acquisition immediately and
+    # only the final accepted frame's intrinsics are needed for projection.
+    frame = None
+    def stream():
+        nonlocal frame
+        for frame in frames:
+            yield frame
+    quality = tracker.fuse_depth(stream(), options, settled_at=sample[1])
+    detection = quality.detections[-1]
+    centers = [item.center_px for item in quality.detections]
     if any(np.linalg.norm(center - centers[0]) > vision.pixel_tolerance for center in centers[1:]):
         raise ArmError('MARKER_UNSTABLE')
     camera = sample[0] @ hand_eye

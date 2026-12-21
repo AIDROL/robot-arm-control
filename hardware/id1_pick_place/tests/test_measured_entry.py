@@ -57,6 +57,78 @@ def test_single_leg_observation_checks_future_pickup_from_camera_pose(measured):
     assert arm.sdk.get_inverse_kinematics.call_args.kwargs['ref_angles'][0] > .03
 
 
+def automatic_observation(arm, start, end, n):
+    arm.continuous_paths = True
+    arm.config = arm.config.model_copy(update={
+        'motion': arm.config.motion.model_copy(update={'adaptive_observation': True})})
+    flow = PickPlace(arm.config, arm, None, lambda _: None, auto_once=True,
+                     planned_observation_yaw=0., short_legs=True)
+    path = [start + (end - start) * i / n for i in range(n + 1)]
+    flow._observation_paths = lambda *args: [path]
+    assert flow._needs_coarse_pickup_check()
+    return flow
+
+
+@pytest.mark.parametrize('legs,modes', [(1, [1]), (3, [1, 3, 2])])
+def test_automatic_observation_previews_only_real_motion_and_checks_coarse_ik(measured, legs, modes):
+    arm, start, end = measured
+    flow = automatic_observation(arm, start, end, legs)
+    events = []
+    arm.emit = events.append
+    details = {}
+    xy = end[:2, 3] + [.03, 0.]
+    flow._plan_observation(start, xy, details, check_pickup=True)
+    calls = arm.sdk.set_position.call_args_list
+    assert [c.kwargs['only_check_type'] for c in calls] == modes
+    assert [c.kwargs['radius'] for c in calls] == [0.] * (legs - 1) + [-1.]
+    assert calls[-1].args[0] == pytest.approx(1000 * end[0, 3])
+    assert arm.sdk.get_inverse_kinematics.call_args.kwargs['ref_angles'][0] > .03
+    assert arm.sdk.get_forward_kinematics.call_args.args[0][0] == pytest.approx(.06)
+    assert list(flow._checked_stages) == ['observation_move']
+    assert len(flow._checked_stages['observation_move']) == legs
+    assert events[-1]['kinematic_steps'] == legs + 1
+    assert events[-1]['controller_steps'] == legs
+    # Refine from the actual camera position. Even an identical XY needs a fresh check.
+    arm.sdk.pose[0] = end[0, 3] * 1000
+    target = end.copy()
+    target[:2, 3] = xy
+    flow._preview_refined_chain(flow._pregrasp_transit_steps([target]))
+    assert [c.kwargs['only_check_type'] for c in calls] == [*modes, 1]
+    assert calls[-1].args[0] == pytest.approx(1000 * xy[0])
+
+
+def test_automatic_observation_rejects_unreachable_coarse_pickup_before_firmware(measured):
+    arm, start, end = measured
+    flow = automatic_observation(arm, start, end, 2)
+    solve = arm.sdk.get_inverse_kinematics.side_effect
+    arm.sdk.get_inverse_kinematics.side_effect = lambda pose, **kw: (
+        (10, []) if pose[0] > 1000 * end[0, 3] + 1 else solve(pose, **kw))
+    with pytest.raises(ArmError, match='CONTROLLER_PREVIEW_REJECTED'):
+        flow._plan_observation(start, end[:2, 3] + [.03, 0.], {}, check_pickup=True)
+    arm.sdk.set_position.assert_not_called()
+    assert not flow._checked_stages
+
+
+@pytest.mark.parametrize('fault,reason', [('partial', 'INVALID_OBSERVATION_PREVIEW'),
+                                          ('carrying', 'INVALID_OBSERVATION_PREVIEW'),
+                                          ('wrong_stage', 'INVALID_OBSERVATION_PREVIEW'),
+                                          ('incomplete', 'CONTROLLER_PREVIEW_INCOMPLETE'),
+                                          ('canceled', 'JOB_CANCELED')])
+def test_coarse_lookahead_cannot_truncate_or_authorize_a_chain(measured, fault, reason):
+    arm, start, end = measured
+    automatic_observation(arm, start, end, 1)
+    arm.carrying = fault == 'carrying'
+    if fault == 'incomplete':
+        arm._continuous_chain = Mock(return_value=[{'stage': 'observation_move'}])
+    if fault == 'canceled':
+        arm.chain_canceled = lambda: True
+    stage = 'lift' if fault == 'wrong_stage' else 'observation_move'
+    with pytest.raises(ArmError, match=reason):
+        arm.preview_cartesian_chain([(stage, end, .04, .03)], coarse_pickup_xy=end[:2, 3] + [.03, 0.],
+                                    firmware_prefix_count=1 if fault == 'partial' else None)
+    arm.sdk.set_position.assert_not_called()
+
+
 @pytest.mark.parametrize("stage", ["park", "observation_move", "pregrasp_transfer"])
 @pytest.mark.parametrize("rate,entry", [(.04, 80/3), (.02, 80/3), (.04, None)])
 def test_configured_empty_entry_matches_preview_and_preserves_later_rate(measured, stage, rate, entry):

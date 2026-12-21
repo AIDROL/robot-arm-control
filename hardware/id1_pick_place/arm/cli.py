@@ -115,7 +115,7 @@ def diagnose(config):
     return report
 
 
-def main(argv=None):
+def main(argv=None, *, direct=False, staged_view=False):
     parser = argparse.ArgumentParser(description="AIDROL ARM hardware commissioning")
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--task", type=Path)
@@ -145,6 +145,14 @@ def main(argv=None):
     parser.add_argument("--park-negative-y", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--planned-route", type=json.loads, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if type(staged_view) is not bool or (staged_view and not direct):
+        parser.error('空爪中点复查仅用于已确认的直接模式批次')
+    if type(direct) is not bool or direct and not (
+            args.command == 'pick-place' and args.auto_once and args.planned_short_legs
+            and args.authorize_arm and args.authorize_gripper and args.supervised
+            and args.planned_observation_yaw is not None and args.planned_observation_style
+            and args.planned_route is None and not args.authorize_negative_release):
+        parser.error('直接模式仅用于经现场 START 授权的自动批次')
     automatic_trial = args.auto_once or args.confirm_grasp_only
     if args.planned_observation_yaw is not None and (
         not math.isfinite(args.planned_observation_yaw) or not args.supervised or args.command != 'pick-place'
@@ -182,6 +190,10 @@ def main(argv=None):
     if args.planned_short_legs:
         result["short_legs"] = True
         result["continuous_paths"] = True
+    if direct:
+        result['direct'] = True
+    if staged_view:
+        result['staged_view'] = True
     arm = None
     flow = None
     stop_state = {}
@@ -192,7 +204,67 @@ def main(argv=None):
         kind = event.get('event')
         # Keep the raw attempts in events.jsonl. A terminal rejection still goes
         # into the failed result with the original SDK code and preview detail.
-        if kind == 'controller_preview_started':
+        if kind == 'sample' and event.get('wide_window_frames'):
+            count = len(event['wide_window_frames'])
+            result['wide_window_frames'] = event['wide_window_frames']
+            print(f"D435 已确认 ID{event['marker_id']:02d}，连续五帧测量通过，其中 {count} 帧使用大窗口识别。", flush=True)
+        elif event.get('stage') == 'depth_measurement' and event.get('marker_misses'):
+            marker = event['marker_id']
+            result['marker_misses'] = event['marker_misses']
+            if kind == 'retry' and event['marker_misses'] == 1 and event.get('error_code') == 'MARKER_NOT_DETECTED':
+                print(f"D435 本帧未识别到 ID{marker:02d}，保持原位重新采集连续五帧。", flush=True)
+            elif kind == 'sample':
+                print(f"D435 已重新确认 ID{marker:02d}，连续五帧测量通过。", flush=True)
+            elif kind == 'reacquire_failed':
+                print(f"D435 未能重新取得 ID{marker:02d} 的连续五帧有效测量，取消本次抓取。", flush=True)
+        elif kind == 'observation_route_selected':
+            when = '空爪抬升后' if event['after_clearance'] else '观察预检时'
+            print(f"{when}已切换观察位，TCP {event['xyz_mm']} mm，"
+                  f"偏航 {event['yaw_deg']:.2f}°。抓取和放置目标不变。", flush=True)
+        elif kind == 'empty_view_prefix':
+            print(f"空爪将先到已查验的观察中点 {event['xyz_mm']} mm，后半程需停稳后重新检查。", flush=True)
+        elif kind == 'empty_view_midpoint':
+            print(f"空爪已在 {event['xyz_mm']} mm 停稳，从实测关节复查后半程。", flush=True)
+        elif kind == 'splitter_lower_review_pending':
+            veto = event['lower_veto']
+            location = '远端搬运点' if veto['segment'] == 'transfer' else '远端放料下降点'
+            print(f"ID05 {location} {veto['xyz_mm']} mm 静态查询被拒，连续逆解通过。"
+                  "此夹法需要控制器整链复核。", flush=True)
+        elif kind == 'lower_review_required':
+            phase = '试提后持件' if event['carrying'] else '闭爪前空爪'
+            print(f"ID05 {phase}复核 {event['step_count']} 段，从实测位姿开始。"
+                  "整链通过后才能继续。", flush=True)
+            result.setdefault('lower_reviews', []).append(dict(carrying=event['carrying'],
+                              step_count=event['step_count'], passed=False))
+            if event.get('transfer_review'):
+                result['lower_reviews'][-1]['transfer_review'] = True
+        elif kind == 'lower_review_passed':
+            result['lower_reviews'][-1]['passed'] = True
+            if event.get('transfer_review'):
+                result['lower_reviews'][-1]['transfer_review'] = True
+                print("ID05 远端搬运复核通过，横移时将在已查验的短段终点停稳，按实测关节检查下一段。", flush=True)
+            print(f"ID05 控制器整链复核通过，共 {event['step_count']} 段。", flush=True)
+        elif kind == 'splitter_grasp_rejected':
+            print(f"分光器夹法未通过，搬运终点 TCP 偏航 {event['transfer_yaw_deg']:+.2f}°。"
+                  f"{event['reason']}", flush=True)
+        elif kind == 'splitter_grasp_selected':
+            choice = '保留原夹法' if event['flipped'] == event['preferred'] else '改用对称夹法'
+            print(f"分光器{choice}，夹取 TCP 偏航 {event['pickup_yaw_deg']:+.2f}°，"
+                  f"搬运终点 TCP 偏航 {event['transfer_yaw_deg']:+.2f}°。"
+                  "空爪转向后将按实测关节复核整条路径。", flush=True)
+        elif kind == 'transfer_route_selected' and event['screened']:
+            phase = '抓取前' if event['before_grip'] else '试提后'
+            style = {'sync': '同步转动', 'early': '提前转动', 'late': '延后转动',
+                     'outward': '外侧折线', 'offset_late': '延后大角度转动', 'offset_early': '提前大角度转动',
+                     'offset_reverse': '中间路线反向转动', 'outward_reverse': '外侧路线反向转动'
+                     }.get(event['style'], event['style'])
+            print(f"{phase}选定{style}，平移 {event['distance_mm']:g} mm，旋转 {event['turn_deg']:g}°，"
+                  f"外绕 {event['offset_mm']:g} mm，"
+                  f"分 {event['strokes']} 段连续运动，已检查 {event['attempts']} 条候选路径。", flush=True)
+        elif kind == 'direct_path_planned':
+            print(f"直接模式 {event['first_segment']}，{event['kinematic_steps']} 段运动学检查"
+                  f"用时 {event['elapsed_seconds']:.2f} 秒。", flush=True)
+        elif kind == 'controller_preview_started':
             title = {'grasp_clearance': '抓前整条路径预检', 'grasp_approach': '抓前整条路径预检',
                      'lift': '试提后搬运路径复核', 'observation_move': '观察路径预检',
                      'park': '返回路径预检'}.get(event['first_segment'])
@@ -205,6 +277,13 @@ def main(argv=None):
             print(f"本组运动学检查 {event['kinematics_seconds']:.1f} 秒，"
                   f"控制器预检 {event['check_seconds']:.1f} 秒，"
                   f"其中 {event['through_points']} 个中间点按连续直线检查。", flush=True)
+        elif kind == 'controller_preview_entry_recheck':
+            print(f"{event['segment']} 首段预检返回 24，核对静止起点后按 "
+                  f"{event['speed_mm_s']:g} mm/s 复查一次。", flush=True)
+        elif kind == 'controller_preview_speed_retry' and event.get('full_review'):
+            phase = '试提后的持件抬升' if event.get('carrying') else '空爪净空下降'
+            scope = '抬升至撤离的全部路径' if event.get('carrying') else '整条抓放路径'
+            print(f"{phase}改为 {event['retry_speed_mm_s']:g} mm/s，重新检查{scope}。", flush=True)
         elif kind == 'controller_preview_speed_retry':
             print(f"{event['stage']} 调整到 {event['retry_speed_mm_s']:g} mm/s，重新预检中。", flush=True)
         elif kind == 'controller_preview_slow':
@@ -334,6 +413,9 @@ def main(argv=None):
                         except Exception as error:
                             stop_state.update(stop_confirmed=False, stop_error=str(error))
                 stack.callback(stop_on_exception)
+                if direct:
+                    emit({'stage': 'sdk', 'event': 'direct_mode_requested'})
+                    arm.enable_direct_planning()
             if (args.command in {'gripper-test', 'approach-test'} and args.supervised
                     and cfg.gripper.verified_max_force is None):
                 arm._idle()
@@ -460,7 +542,7 @@ def main(argv=None):
                                  confirm_lift=confirm_lift if args.command not in {"dry-run", "self-test"} else arm.confirm_lift,
                                  confirm_motion=confirm_motion if args.supervised else None,
                                  auto_once=automatic_trial, planned_observation_yaw=args.planned_observation_yaw,
-                                 short_legs=args.planned_short_legs,
+                                 short_legs=args.planned_short_legs, staged_view=staged_view,
                                  planned_observation_style=args.planned_observation_style,
                                  planned_grasp_flip=args.planned_grasp_flip, planned_route=args.planned_route)
                 if args.command == "vision-test" and (args.visualize or args.save_frame):
@@ -535,6 +617,19 @@ def main(argv=None):
     except (Exception, KeyboardInterrupt) as error:
         result.update(status="failed", error_code=getattr(error, "code", type(error).__name__), error=str(error))
         result.update(stop_state)
+        # ExitStack has already run the stop handler. Diagnostic I/O must
+        # neither delay that handler nor mask the original measurement error.
+        missed = getattr(error, 'missed_frame', None)
+        if missed is not None:
+            result['missed_frame_number'] = int(missed.number)
+            try:
+                import cv2
+                path = directory / 'd435-marker-miss.png'
+                if not cv2.imwrite(str(path), cv2.cvtColor(missed.rgb, cv2.COLOR_RGB2BGR)):
+                    raise OSError('cannot write D435 diagnostic image')
+                result['missed_frame_file'] = path.name
+            except Exception as save_error:
+                result['missed_frame_save_error'] = str(save_error)
         if hasattr(error, 'preview_failure'):
             result["preview_failure"] = error.preview_failure
         if flow is not None:

@@ -100,7 +100,7 @@ class OverheadMarker:
         return {"xy_mm": center[:2].tolist(), "yaw_deg": float(yaw), "corners_px": corners.tolist()}
 
 
-def measure_markers(locators, frame):
+def measure_markers(locators, frame, *, excluded=()):
     first = locators[0]
     height, width = frame.shape[:2]
     if (width, height) != first.calibration.image_size:
@@ -120,6 +120,13 @@ def measure_markers(locators, frame):
             corners, ids, _ = first.detector.detectMarkers(image)
             if ids is None:
                 continue
+            # Inspect detections already available. Never wait or run a separate
+            # detection pass for a cube the operator explicitly removed.
+            for locator in excluded:
+                for index in np.flatnonzero(ids.ravel() == locator.marker_id):
+                    pixels = (corners[index].reshape(4, 2) + .5) * scale - .5
+                    if locator.top_tag(pixels):
+                        raise ValueError(f'五标模式检测到已声明移走的 ID{locator.marker_id:02d} 顶标，请核对现场')
             for marker_id in tuple(pending):
                 locator = pending[marker_id]
                 matches = np.flatnonzero(ids.ravel() == marker_id)
@@ -179,12 +186,12 @@ def capture_overhead(camera_index, exposures):
                 yield frame, exposure, int(metadata.frame_id)
 
 
-def locate_many(locators, camera_index, exposures, out):
+def locate_many(locators, camera_index, exposures, out, *, excluded=()):
     readings = {locator.marker_id: [] for locator in locators}
     preview, best_count = None, 0
     for frame, exposure, frame_id in capture_overhead(camera_index, exposures):
         try:
-            measured = measure_markers(locators, frame)
+            measured = measure_markers(locators, frame, excluded=excluded) if excluded else measure_markers(locators, frame)
         except ValueError as error:
             # Preserve the failing exposure before unwinding the acquisition process.
             image = out / 'overhead-failed.png'
@@ -206,11 +213,57 @@ def locate_many(locators, camera_index, exposures, out):
     for locator in locators:
         samples = readings[locator.marker_id]
         if samples:
-            results[locator.marker_id] = summarize(locator, samples)
+            results[locator.marker_id] = summarize(locator, correct_single_corner(locator, samples))
     (out / "overhead.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     if preview is not None and not cv2.imwrite(str(out / "overhead.jpg"), preview):
         raise OSError("无法保存海康采图记录")
     return results
+
+
+def correct_single_corner(locator, readings):
+    """Use the intact diagonal and edge only when another exposure corroborates them.
+
+    ID22 occasionally locks onto the edge of its backing at two exposures.
+    Voting across three frames would prefer that repeated bad corner. Work in
+    the calibrated tag plane, keeping the raw pixel measurements unchanged.
+    """
+    size = locator.marker_size_mm
+    if (size is None or len(readings) != 3 or len({r['exposure_us'] for r in readings}) != 3
+            or len({r['frame_id'] for r in readings}) != 3):
+        return readings
+    pixels = np.asarray([r['corners_px'] for r in readings], dtype=float)
+    if (pixels.shape != (3, 4, 2) or not np.isfinite(pixels).all()
+            or not all(locator.top_tag(q) for q in pixels)):
+        return readings
+    points = np.array([locator.calibration.points_on_plane(q, locator.z_mm)[:, :2] for q in pixels])
+    spans = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=2).max(axis=0)
+    k = int(np.argmax(spans))
+    if not (5. < spans[k] <= .2 * size and np.max(np.delete(spans, k)) <= .5):
+        return readings
+
+    # Opposite diagonals of a rectangle share their midpoint. Historical
+    # good ID22 frames have ~1.5 mm closure error, the outliers exceeded 7 mm.
+    closure = np.linalg.norm(points[:, 0] + points[:, 2] - points[:, 1] - points[:, 3], axis=1)
+    trusted = closure <= 2.5
+    if not trusted.any() or not np.all(trusted | (closure > 5.)):
+        return readings
+    corrected = []
+    for sample, q, error in zip(readings, points, closure):
+        if error <= 2.5:
+            corrected.append(sample)
+            continue
+        center = (q[(k+1) % 4] + q[(k-1) % 4]) / 2.
+        predicted = 2. * center - q[(k+2) % 4]
+        if np.max(np.linalg.norm(points[trusted, k] - predicted, axis=1)) > 2.5:
+            return readings
+        # Match measure_corners' +X convention. Only use measured corners
+        # from this frame, never a pixel or pose copied from the other frame.
+        axis = q[1] - q[2] if k in (0, 3) else q[0] - q[3]
+        yaw = float(np.degrees(np.arctan2(axis[1], axis[0])))
+        corrected.append(dict(sample, excluded_corner=k, closure_error_mm=float(error),
+                              raw_xy_mm=sample['xy_mm'], raw_yaw_deg=sample['yaw_deg'],
+                              xy_mm=center.tolist(), yaw_deg=yaw))
+    return corrected
 
 
 def summarize(locator, readings):

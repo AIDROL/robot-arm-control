@@ -1,15 +1,35 @@
-"""Geometry for the six-marker C02/M02 bench. Units are mm except TCP transforms."""
+"""Geometry for the C02/M02 bench. Units are mm except TCP transforms."""
 from itertools import combinations, permutations
-from math import dist, hypot, isfinite, sqrt
+from math import atan2, dist, hypot, isfinite, sqrt
 
 from scipy.spatial.transform import Rotation
 
 from .geometry import transform
 
 # Approximate disks about the top tags: 80x80, 100x91, offset screen,
-# and an assumed 100x100 spare. This is a tabletop occupancy filter only.
+# and the legacy allowance for the spare. This is a tabletop occupancy filter only.
 RADII_MM = {1: 57, 4: 57, 21: 68, 22: 68, 2: 75, 5: 71}
 GAP_MM = 5
+# Ranking preference only. This isn't a bound on the controller or on J1.
+EMPTY_SWEEP_WEIGHT_MM_PER_RAD = 100.
+
+
+def base_sweep_rad(start_xy, end_xy):
+    """Unsigned angle between two XY bearings at the base, independent of tool yaw."""
+    x, y = start_xy
+    u, v = end_xy
+    return atan2(abs(x * v - y * u), x * u + y * v)
+
+
+def max_empty_sweep_rad(problem, observations, start, order):
+    """Estimate unloaded transitions using tag centres, including the final park."""
+    previous = start[:2, 3] * 1000.
+    peak = 0.
+    for marker_id in order:
+        peak = max(peak, base_sweep_rad(previous, observations[marker_id]['xy_mm']))
+        target = problem['markers'][str(marker_id)]['target']
+        previous = target['x_mm'], target['y_mm']
+    return max(peak, base_sweep_rad(previous, park_pose()[:2, 3] * 1000.))
 
 
 def pickup_reach_warnings(observations):
@@ -38,15 +58,34 @@ def park_pose():
 
 def _points(problem, observations):
     ids = problem['assembly_order']
-    expected = {1, 4, 21, 22}
+    removed = problem.get('removed_marker')
+    if removed is not None:
+        if removed.get('marker_id') != 4 or 'spare_marker' in problem:
+            raise ValueError('五标方案只允许移走 ID04，且不能同时指定备用件')
+        splitter = 5
+    else:
+        spare = problem.get('spare_marker', {}).get('marker_id')
+        if type(spare) is not int or spare not in (4, 5):
+            raise ValueError('备用分光立方体必须为 ID04 或 ID05')
+        splitter = 5 if spare == 4 else 4
+    radii = RADII_MM
+    if splitter == 5:
+        if ('fixed_screen' in problem or problem['markers'].get('5', {}).get('role') != 'splitter'
+                or problem['markers']['5'].get('base_size_mm') != [80, 80]):
+            raise ValueError('缺少 ID05 分光立方体底座确认')
+        # Operator confirmed identical 80 x 80 bases for this substitution.
+        radii = {**RADII_MM, 5: RADII_MM[4]}
+        if removed is not None:
+            del radii[4]
+    expected = {1, splitter, 21, 22}
     if 'fixed_screen' not in problem:
         expected.add(2)
     elif problem['fixed_screen']['marker_id'] != 2:
         raise ValueError('固定光屏必须是 ID02')
     if (len(ids) != len(expected) or set(ids) != expected or any(type(i) is not int for i in ids)
             or set(problem['markers']) != {str(i) for i in expected}
-            or problem['spare_marker']['marker_id'] != 5 or set(observations) != set(RADII_MM)):
-        raise ValueError('需要六标和备用 ID05。固定光屏时搬运四件，可移动光屏时搬运五件')
+            or set(observations) != set(radii)):
+        raise ValueError(f'本轮分光器 ID{splitter:02d}，请核对任务和全部在场标记 {sorted(radii)}')
     source = {k: row['xy_mm'] for k, row in observations.items()}
     target = {}
     for k in ids:
@@ -55,16 +94,16 @@ def _points(problem, observations):
     if any(len(xy) != 2 or not all(map(isfinite, xy)) for xy in (*source.values(), *target.values())):
         raise ValueError('平面坐标无效')
     for i, j in combinations(source, 2):
-        if dist(source[i], source[j]) < RADII_MM[i] + RADII_MM[j] + GAP_MM:
+        if dist(source[i], source[j]) < radii[i] + radii[j] + GAP_MM:
             raise ValueError(f'初始 ID{i:02d} 和 ID{j:02d} 底座估算间距不足')
-    return source, target
+    return source, target, radii
 
 
-def _blocked(source, target, order):
+def _blocked(source, target, order, radii):
     occupied = source.copy()
     for i in order:
         for j, xy in occupied.items():
-            if j != i and dist(target[i], xy) < RADII_MM[i] + RADII_MM[j] + GAP_MM:
+            if j != i and dist(target[i], xy) < radii[i] + radii[j] + GAP_MM:
                 return f'ID{i:02d} 目标区被 ID{j:02d} 占用'
         occupied[i] = target[i]
 
@@ -81,7 +120,7 @@ def _pending_ids(problem, pending):
 
 def pending_pickups(problem, observations, *, pending=None):
     """Skip only tags inside both final-scene tolerances. Keep their measured footprints."""
-    source, target = _points(problem, observations)
+    source, target, _ = _points(problem, observations)
     settings = problem['workflow']
     xy_limit, yaw_limit = settings['scene_match_xy_mm'], settings['scene_match_yaw_deg']
     if not all(isfinite(limit) and limit > 0 for limit in (xy_limit, yaw_limit)):
@@ -99,23 +138,23 @@ def pending_pickups(problem, observations, *, pending=None):
 
 
 def validate_order(problem, observations, order, *, pending=None):
-    source, target = _points(problem, observations)
+    source, target, radii = _points(problem, observations)
     if sorted(order) != sorted(_pending_ids(problem, pending)):
         raise ValueError('预检顺序与待搬运清单不符')
-    reason = _blocked(source, target, order)
+    reason = _blocked(source, target, order, radii)
     if reason:
         raise ValueError(reason)
 
 
 def ranked_orders(problem, observations, start, *, pending=None):
-    source, target = _points(problem, observations)
+    source, target, radii = _points(problem, observations)
     ids = _pending_ids(problem, pending)
     if not ids:
         return [(0., ())]
     park = park_pose()[:2, 3] * 1000.
     candidates = []
     for order in permutations(ids):
-        reason = _blocked(source, target, order)
+        reason = _blocked(source, target, order, radii)
         if reason:
             continue
         # Loaded XY spans are order-independent. Use empty travel as a

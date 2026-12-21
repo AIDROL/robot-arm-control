@@ -7,20 +7,60 @@ site="$here/config/site/profiles/C02"
 job="$site/problem.json"
 reference="$site/reference.json"
 tool="$here/run-id1"
-[[ $# == 1 ]] || { echo 'Usage: run-c02 {check|locate|plan|auto|auto-preview|resume-plan|resume-preview}' >&2; exit 2; }
-case "$1" in
-  check|locate|plan) action=("$1") ;;
+usage() {
+  echo '用法：run-c02 {check|plan|auto|auto-preview|direct|direct-preview} [--splitter-05|--no-id04] [--fast-z] 或 run-c02 locate [--splitter-05|--no-id04] 或 run-c02 {resume-plan|resume-preview}' >&2
+  echo '五标 direct 或 direct-preview 可另加 --staged-view，允许空爪在观察路径中点停稳复查。' >&2
+  echo '五标 direct 或 direct-preview 可另加 --first-id05，要求从待搬运的 ID05 开始。' >&2
+  exit 2
+}
+[[ $# -gt 0 ]] || usage
+mode=$1
+shift
+fast=false
+swap=false
+removed=false
+staged=false
+first_id05=false
+for option in "$@"; do
+  case "$option" in
+    --first-id05) [[ $first_id05 == false && $mode =~ ^(direct|direct-preview)$ ]] || usage
+                  first_id05=true ;;
+    --staged-view) [[ $staged == false && $mode =~ ^(direct|direct-preview)$ ]] || usage
+                   staged=true ;;
+    --fast-z) [[ $fast == false && $mode =~ ^(check|plan|auto|auto-preview|direct|direct-preview)$ ]] || usage
+              fast=true ;;
+    --splitter-05) [[ $swap == false && $mode =~ ^(check|locate|plan|auto|auto-preview|direct|direct-preview)$ ]] || usage
+                   swap=true ;;
+    --no-id04) [[ $removed == false && $mode =~ ^(check|locate|plan|auto|auto-preview|direct|direct-preview)$ ]] || usage
+               removed=true ;;
+    *) usage ;;
+  esac
+done
+if [[ ( $staged == true || $first_id05 == true ) && $removed != true ]]; then usage; fi
+case "$mode" in
+  check|locate|plan) action=("$mode") ;;
   resume-plan) action=(plan --resume-after 21) ;;
-  auto|auto-preview|resume-preview)
+  auto|auto-preview|direct|direct-preview|resume-preview)
     [[ -t 0 ]] || { echo '请在现场交互终端启动。' >&2; exit 2; }
     action=(run --batch-auto)
-    if [[ $1 == resume-preview ]]; then action+=(--resume-after 21); fi
-    if [[ $1 != auto ]]; then action+=(--preview); fi ;;
-  *) echo '请选择 check、locate、plan、auto、auto-preview、resume-plan 或 resume-preview' >&2; exit 2 ;;
+    if [[ $mode == direct || $mode == direct-preview ]]; then action+=(--direct); fi
+    if [[ $mode == resume-preview ]]; then action+=(--resume-after 21); fi
+    if [[ $mode == *-preview ]]; then action+=(--preview); fi ;;
+  *) usage ;;
 esac
-if [[ $1 == locate ]]; then exec "$tool" locate --problem "$job"; fi
-if [[ $1 != check ]]; then
-  echo '本轮六标重新定位。保持激光关闭，核对光屏、线缆、夹爪与镜架全程净空。光路验收前需落实光束终止装置。'
+if [[ $fast == true ]]; then action+=(--fast-z); fi
+if [[ $swap == true || $removed == true ]]; then action+=(--splitter-05); fi
+if [[ $removed == true ]]; then action+=(--no-id04); fi
+if [[ $staged == true ]]; then action+=(--staged-view); fi
+if [[ $first_id05 == true ]]; then action+=(--first-id05); fi
+if [[ $mode == locate ]]; then exec "$tool" "${action[@]}" --problem "$job"; fi
+if [[ $mode != check ]]; then
+  if [[ $removed == true ]]; then
+    echo '本轮使用 ID05，按五标重新定位。请确认 ID04 已移出工作区。'
+  else
+    echo '本轮六标重新定位。'
+  fi
+  echo '保持激光关闭，核对光屏、线缆、夹爪与镜架全程净空。光路验收前需落实光束终止装置。'
   action+=(--measured-pickups --scene-reference "$reference" --adaptive-m02)
   "$tool" status
 fi

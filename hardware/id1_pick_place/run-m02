@@ -8,16 +8,21 @@ site="$here/config/site/profiles/M02"
 job="$site/problem.json"
 reference="$site/reference.json"
 tool="$here/run-id1"
-[[ $# == 1 ]] || { echo 'Usage: bash hardware/id1_pick_place/run-m02 {check|locate|plan|auto|auto-preview|resume-plan|resume|resume-preview}' >&2; exit 2; }
+if [[ $# != 1 && ( $# != 2 || $2 != --fast-z || ! $1 =~ ^(check|plan|auto|auto-preview|direct|direct-preview)$ ) ]]; then
+  echo '用法：run-m02 {check|plan|auto|auto-preview|direct|direct-preview} [--fast-z] 或 run-m02 {locate|resume-plan|resume|resume-preview}' >&2
+  exit 2
+fi
 case "$1" in
   check|locate) action=("$1") ;;
   plan|resume-plan) action=(plan) ;;
-  auto|auto-preview|resume|resume-preview)
+  auto|auto-preview|direct|direct-preview|resume|resume-preview)
     [[ -t 0 ]] || { echo '实机调试需要现场交互终端' >&2; exit 2; }
     action=(run --batch-auto)
-    if [[ $1 == auto-preview || $1 == resume-preview ]]; then action+=(--preview); fi ;;
-  *) echo '请选择 check、locate、plan、auto、auto-preview、resume-plan、resume 或 resume-preview' >&2; exit 2 ;;
+    if [[ $1 == direct || $1 == direct-preview ]]; then action+=(--direct); fi
+    if [[ $1 == *-preview ]]; then action+=(--preview); fi ;;
+  *) echo '请选择 check、locate、plan、auto、auto-preview、direct、direct-preview、resume-plan、resume 或 resume-preview' >&2; exit 2 ;;
 esac
+if [[ $# == 2 ]]; then action+=(--fast-z); fi
 if [[ $1 == resume || $1 == resume-plan || $1 == resume-preview ]]; then
   action+=(--resume-after 21)
   echo '续跑会先复核 ID21 在目标位，再按六标实测结果规划剩余器件。'
