@@ -242,6 +242,11 @@ class PickPlace:
 
     @contextmanager
     def phase(self, name):
+        from .joint_trace import CURRENT
+        trace = CURRENT.get()
+        if trace is not None:
+            trace.phase = name
+            trace.push('phase')
         self.current_phase = name
         if self.arm.monitor is not None:
             self.arm.monitor.phase = name
@@ -277,6 +282,12 @@ class PickPlace:
         """Dispatch only the points authorized by the current measured preview."""
         if not legs:
             return None
+        motion = self.config.motion
+        if (getattr(motion,'mzi_speed_300',False) and name in ('observation_move','park')
+                and self.arm.continuous_paths):
+            if check_held or self.object_gripped or self.arm.carrying:
+                raise ArmError('INVALID_EMPTY_TRAVEL')
+            acceleration = motion.empty_acceleration
         if self.arm.continuous_paths:
             rate_cap = self._preview_speed_limits.get(name, np.inf)
             requested = [(p, min(rate_cap, v)) for p,v in legs]
@@ -287,7 +298,8 @@ class PickPlace:
             commands = [(p, v, (), None) for p,v in legs]
         for goal, speed, via, start in commands:
             options = dict(via=via, expected_start=start) if start is not None else {}
-            result = self._move(name, goal, speed=speed, acceleration=acceleration,
+            acc = acceleration(speed) if callable(acceleration) else acceleration
+            result = self._move(name, goal, speed=speed, acceleration=acc,
                                 check_held=check_held, **options)
         return result
 
@@ -324,6 +336,10 @@ class PickPlace:
                 if initial_joints is not None:
                     joint7_samples.append((self.arm.clock(), float(self.arm.read_joint_angles()[6])))
             options = dict(via=via, expected_start=expected_start) if expected_start is not None else {}
+            if self.config.motion.mzi_fast_empty and name in ('observation_move', 'pregrasp_transfer', 'park'):
+                if self.object_gripped or check_held:
+                    raise ArmError('INVALID_EMPTY_TRAVEL')
+                options['empty_stage'] = name
             sample = self.arm.move_pose(goal, speed, deadline=deadline,
                                         monitor=watch,
                                         contact=contact, contact_first=contact_first,
@@ -460,14 +476,22 @@ class PickPlace:
 
     def _path_to(self, current, target, clearance_z, *, rotate_during_translation=False, via_xy=None):
         """Clear vertically before changing XY or orientation, then descend."""
+        motion = self.config.motion
         clear = at_z(current, max(current[2, 3], target[2, 3], clearance_z))
+        above = at_z(target, clear[2, 3])
+        # Empty Z400 departures can read a few microns high or low. A separate
+        # correction can be below MoveJoint's minimum speed. Plan from the
+        # unmodified measurement to the exact plane over the first XY leg.
+        if (motion.mzi_unified and clearance_z == target[2, 3] == OBSERVATION_TCP_Z_M
+                and abs(current[2, 3] - clearance_z) <= min(.00005, motion.position_tolerance_m)
+                and np.linalg.norm(current[:2, 3] - target[:2, 3]) > .001):
+            clear, above = current, target
         oriented = clear.copy()
         oriented[:3, :3] = target[:3, :3]
-        above = at_z(target, clear[2, 3])
         path = [current]
         waypoints = [clear, above, target] if rotate_during_translation else [clear, oriented, above, target]
         if via_xy is not None:
-            corner = oriented.copy()
+            corner = at_z(oriented, above[2, 3])
             corner[:2, 3] = via_xy
             if rotate_during_translation:
                 first = np.linalg.norm(via_xy - clear[:2, 3])
@@ -479,19 +503,36 @@ class PickPlace:
         for pose in waypoints:
             if not np.allclose(pose, path[-1], rtol=0, atol=1e-12):
                 path.extend(cartesian_turn_waypoints(path[-1], pose))
-        motion = self.config.motion
         profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
         goals = transit_waypoints(current, path[1:], profile.split_long_moves)
         return [current, *self._transit(current, goals)]
 
-    def park_steps(self, start):
-        goal = park_pose()
+    def _empty_travel_steps(self, stage, path):
+        """Build identical empty-leg rates for the batch, measured preview and dispatch."""
         motion = self.config.motion
         profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
+        legs = [(goal, motion.empty_leg_speed(stage, start, goal)) for start,goal in zip(path,path[1:])]
+        # Mixed empty routes use separate ramps only on the new profile.
+        # The same speed-to-ramp rule is checked again during dispatch.
+        fast = (motion.native_fast_empty and stage in ('observation','observation_move','park','pregrasp_transfer')
+                and all(speed == .160 for _,speed in legs))
+        acc = .090 if fast else profile.transfer_acceleration_mm_s2 / 1000.
+        if motion.mzi_speed_300 and stage in ('observation', 'observation_move', 'park'):
+            # A preceding slow rise must not throttle the next Z400 traverse.
+            return [(stage, goal, v, motion.empty_acceleration(v)) for goal,v in legs]
+        if motion.mzi_speed_200:
+            acc = .150 if legs and all(rate == motion.speed_m_s for _,rate in legs) else .030
+        return [(stage, goal, speed, acc) for goal,speed in legs]
+
+    def park_steps(self, start):
+        from .photo_pose import photo_pose
+        unified = self.config.motion.mzi_unified
+        goal = photo_pose() if unified else park_pose()
+        motion = self.config.motion
         path = self._path_to(start, goal, max(goal[2, 3], motion.transfer_height_m or 0.),
-                             rotate_during_translation=True)
-        return [('park', point, profile.observation_mm_s / 1000.,
-                 profile.transfer_acceleration_mm_s2 / 1000.) for point in path[1:]]
+                             rotate_during_translation=True,
+                             via_xy=np.array([.279, -.260]) if unified and start[1,3] < -.20 else None)
+        return self._empty_travel_steps('park', path)
 
     def park_after_release(self):
         """Stay inside the last supervised session, including its stop handler."""
@@ -513,7 +554,10 @@ class PickPlace:
             self._move_path('park', [(p,v) for _,p,v,_ in steps], steps[0][3])
         self._check_cancel()
         actual, _ = self.arm.read_settled_pose()
-        if not self._pose_matches(actual, park_pose()):
+        if self.config.motion.mzi_unified:
+            from .photo_pose import require_photo
+            require_photo(actual, self.arm.read_joint_angles())
+        elif not self._pose_matches(actual, park_pose()):
             raise ArmError('PARK_POSE_MISMATCH')
         return {'park_completed': True, 'park_tcp_m': actual.tolist()}
 
@@ -543,13 +587,12 @@ class PickPlace:
             if gripper_needed:
                 self.arm.initialize_gripper()
                 self._grip("open", closing=False)
-        profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
         if len(path) == 1:
             return current
 
         def execute(points):
-            return self._move_path('observation_move', [(p, profile.observation_mm_s/1000.) for p in points[1:]],
-                                   profile.transfer_acceleration_mm_s2/1000.)
+            steps = self._empty_travel_steps('observation_move', points)
+            return self._move_path('observation_move', [(p, v) for _, p, v, _ in steps],steps[0][3])
         if staged is not None:
             # No retry handler around either dispatch. A partial move or a
             # rejected second half must leave the claw empty and the cycle stopped.
@@ -665,13 +708,22 @@ class PickPlace:
             path = self._path_to(current, goal, OBSERVATION_TCP_Z_M, rotate_during_translation=False)
             yield path, 'current/direct/0'
 
-    def _plan_empty_midpoint(self, current, xy, candidate, details):
-        """Prove geometric continuity to the camera and grant only the empty prefix."""
-        goal, seed = candidate
-        self._check_empty_view(current, seed, opened=False)
-        if (not self.staged_view or not self.arm.direct_planning or self.arm._at_contact
-                or self.arm._gripper_command_pending or self.planned_route is not None):
-            raise ArmError('INVALID_OBSERVATION_PREVIEW')
+    @staticmethod
+    def can_stage_view(path, style, error):
+        """Only a distant veto on a straight, level empty crossing qualifies."""
+        current, goal = path[0], path[-1]
+        if (style != 'current/direct/1' or error.code != 'TCP_LIMIT'
+                or getattr(error, 'failed_sample', 0) <= 0 or not hasattr(error, 'view_veto_xy')
+                or current[2, 3] > OBSERVATION_TCP_Z_M or abs(goal[2, 3] - OBSERVATION_TCP_Z_M) >= 1e-9):
+            return False
+        delta = goal[:2, 3] - current[:2, 3]
+        flat = [p for p in path[1:] if np.linalg.norm(p[:2, 3] - current[:2, 3]) > 1e-9]
+        return (np.linalg.norm(delta) > .220
+                and (error.view_veto_xy - current[:2, 3]) @ delta > .5 * (delta @ delta)
+                and straight_stroke(at_z(current, OBSERVATION_TCP_Z_M), flat))
+
+    def empty_view_legs(self, current, goal):
+        """Use the identical physical midpoint for the batch forecast and the empty approach."""
         clear = at_z(current, OBSERVATION_TCP_Z_M)
         turn = Rotation.from_matrix(clear[:3, :3].T @ goal[:3, :3]).as_rotvec()
         mid = clear.copy()
@@ -679,15 +731,23 @@ class PickPlace:
         mid[:3, :3] = clear[:3, :3] @ Rotation.from_rotvec(.5 * turn).as_matrix()
         prefix = self._path_to(current, mid, OBSERVATION_TCP_Z_M, rotate_during_translation=True)
         tail = self._transit(mid, [goal])
-        motion = self.config.motion
-        profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
-        rates = profile.observation_mm_s / 1000., profile.transfer_acceleration_mm_s2 / 1000.
-        proposed = [('observation_move', p, *rates) for p in [*prefix[1:], *tail]]
+        return prefix, tail
+
+    def _plan_empty_midpoint(self, current, xy, candidate, details):
+        """Prove geometric continuity to the camera and grant only the empty prefix."""
+        goal, seed = candidate
+        self._check_empty_view(current, seed, opened=False)
+        if (not self.staged_view or not self.arm.direct_planning or self.arm._at_contact
+                or self.arm._gripper_command_pending or self.planned_route is not None):
+            raise ArmError('INVALID_OBSERVATION_PREVIEW')
+        prefix, tail = self.empty_view_legs(current, goal)
+        mid = prefix[-1]
+        proposed = self._empty_travel_steps('observation_move', [*prefix, *tail])
         forecast = self.arm._observation_lookahead(proposed, xy)
         split = len(prefix) - 1
         # As for the coarse pickup, suffix IK is advisory only. This label
         # is not a legal motion stage. No forecast rows reach checked_stages.
-        forecast[split:len(proposed)] = [('future_observation', p, *rates) for p in tail]
+        forecast[split:len(proposed)] = [('future_observation', p, v, a) for _, p, v, a in proposed[split:]]
         rows = self.arm._continuous_chain(current, seed, forecast, live=False, tcp_prefix_count=split)
         if (len(rows) != len(forecast) or any(r['stage'] != s[0] for r, s in zip(rows, forecast))
                 or not all(r['static_tcp_queried'] for r in rows[:split])):
@@ -731,15 +791,9 @@ class PickPlace:
                     raise
                 self._check_empty_view(current, seed, opened=after_clearance)
                 if (candidates is not None and not candidates and not after_clearance
-                        and style == 'current/direct/1' and getattr(error, 'view_diagnosis', None) == 'continuous'
-                        and current[2, 3] <= OBSERVATION_TCP_Z_M
-                        and abs(path[-1][2, 3] - OBSERVATION_TCP_Z_M) < 1e-9):
-                    delta = path[-1][:2, 3] - current[:2, 3]
-                    flat = [p for p in path[1:] if np.linalg.norm(p[:2, 3] - current[:2, 3]) > 1e-9]
-                    if (np.linalg.norm(delta) > .220
-                            and (error.view_veto_xy - current[:2, 3]) @ delta > .5 * (delta @ delta)
-                            and straight_stroke(at_z(current, OBSERVATION_TCP_Z_M), flat)):
-                        candidates.append((path[-1].copy(), seed.copy()))
+                        and getattr(error, 'view_diagnosis', None) == 'continuous'
+                        and self.can_stage_view(path, style, error)):
+                    candidates.append((path[-1].copy(), seed.copy()))
                 blocked.add(yaw)
                 rejected.append(dict(yaw_deg=details['observation_yaw_deg'], style=style, reason=str(error)))
                 details['rejected_observation_paths'] = rejected
@@ -768,6 +822,8 @@ class PickPlace:
             raise ArmError('OBSERVATION_ROUTE_CHANGED')
 
     def _observation_options(self, current, coarse_xy):
+        from .m02 import mzi_view_rejection
+
         config = self.config
         motion = config.motion
         args = current, config.tcp_from_camera, coarse_xy, config.vision.observation_m
@@ -775,8 +831,11 @@ class PickPlace:
                        if self.planned_route is not None else None)
         default = transferred if transferred is not None else nominal_observation_pose(*args)
         if not motion.adaptive_observation:
-            yield (self._path_to(current, default, OBSERVATION_TCP_Z_M,
-                                 rotate_during_translation=motion.combine_observation_motion), 'fixed')
+            path = self._path_to(current, default, OBSERVATION_TCP_Z_M,
+                                 rotate_during_translation=motion.combine_observation_motion)
+            if error := mzi_view_rejection(config, path):
+                raise error
+            yield path, 'fixed'
             return
 
         # Rotate the calibrated camera offset toward the part to reduce TCP reach.
@@ -807,6 +866,8 @@ class PickPlace:
             return np.linalg.norm(first + fraction * delta)
 
         detours = []
+        yielded_direct = False
+        rejection = None
         for yaw in yaws:
             goal = transferred if transferred is not None else nominal_observation_pose(*args, yaw=yaw)
             departure, arrival = current[:2, 3], goal[:2, 3]
@@ -824,15 +885,25 @@ class PickPlace:
                 modes = (True, False) if motion.combine_observation_motion else (False,)
                 for combine in modes:
                     path = self._path_to(start, goal, OBSERVATION_TCP_Z_M, rotate_during_translation=combine)
-                    yield (path if start is current else [current, *path]), f'{entry}/direct/{int(combine)}'
+                    path = path if start is current else [current, *path]
+                    if error := mzi_view_rejection(config, path):
+                        rejection = error
+                        continue
+                    yielded_direct = True
+                    yield path, f'{entry}/direct/{int(combine)}'
                 for radius, corner, axis in bypasses:
                     if radius <= direct_radius + 1e-6:
                         continue
                     for combine in modes:
                         path = self._path_to(start, goal, OBSERVATION_TCP_Z_M,
                                              rotate_during_translation=combine, via_xy=corner)
-                        detours.append((path if start is current else [current, *path],
-                                        f'{entry}/{axis}/{int(combine)}'))
+                        path = path if start is current else [current, *path]
+                        if error := mzi_view_rejection(config, path):
+                            rejection = error
+                            continue
+                        detours.append((path, f'{entry}/{axis}/{int(combine)}'))
+        if not yielded_direct and not detours and rejection is not None:
+            raise rejection
         yield from detours
 
     def _needs_coarse_pickup_check(self):
@@ -849,10 +920,7 @@ class PickPlace:
 
     def _preview_observation(self, path, coarse_xy, details, *, check_pickup):
         """Validate remote points from their predecessors, with a live veto on every move."""
-        motion = self.config.motion
-        profile = getattr(motion.pregrasp_profiles, motion.pregrasp_profile)
-        steps = [('observation_move', p, profile.observation_mm_s / 1000.,
-                  profile.transfer_acceleration_mm_s2 / 1000.) for p in path[1:]]
+        steps = self._empty_travel_steps('observation_move', path)
         lookahead = None
         if check_pickup:
             above = path[-1].copy()
@@ -1063,18 +1131,21 @@ class PickPlace:
                            marker_to_pinch_mm=list(self.config.grasp.marker_to_pinch_mm),
                            correction_xy_mm=((obs.pose[:2, 3] - coarse) * 1000.).tolist())
             horizontal, target = select_target(self.arm, self.config, obs, sample)
+            approach = self._empty_travel_steps('pregrasp_transfer', [sample[0], horizontal])
             if (self.arm.supervised and self.planned_observation_yaw is not None
                     and not np.allclose(sample[0], horizontal, atol=1e-9)):
-                self._preview_refined_chain(self._pregrasp_transit_steps([horizontal]))
+                self._preview_refined_chain(approach)
             self._stage_paths['pregrasp_transfer'] = [sample[0], horizontal]
             if not self.config.grasp.symmetric_180:
                 self._stage_paths['pregrasp_transfer'].append(target.pregrasp_tcp)
             details.update(pregrasp_tcp_m=target.pregrasp_tcp.tolist(), grasp_tcp_m=target.grasp_tcp.tolist(),
                            depth_m=quality.depth_m, depth_spread_m=quality.temporal_range_m)
         if not np.allclose(sample[0], horizontal, atol=1e-9):
-            sample = self._move("pregrasp_transfer", horizontal, speed=profile.transfer_mm_s/1000.,
-                                acceleration=profile.transfer_acceleration_mm_s2/1000.)
+            sample = self._move("pregrasp_transfer", horizontal, speed=approach[0][2],
+                                acceleration=approach[0][3])
         with self.phase("pregrasp_rotation") as details:
+            if self.config.motion.mzi_fast_empty and (self.object_gripped or self.arm.carrying):
+                raise ArmError('INVALID_EMPTY_TRAVEL')
             confirm_j7 = None
             if self.arm.supervised and self.config.grasp.symmetric_180:
                 def confirm_j7(start, goal):
@@ -1084,8 +1155,8 @@ class PickPlace:
                         'pregrasp_transfer', sample[0], target.pregrasp_tcp) is not True:
                     raise ArmError('MOTION_UNAUTHORIZED')
             flipped = self.planned_grasp_flip
-            if (preflight_placement and self._adaptive_transfer() and self.config.vision.marker_id in (4, 5)
-                    and self.config.grasp.symmetric_180 and flipped is not None):
+            if (preflight_placement and self._adaptive_transfer() and self.config.screen_symmetric_transfer
+                    and flipped is not None):
                 flipped = self._splitter_grasp(sample[0], obs.pose, target)
                 details['grasp_flipped'] = flipped
             actual, grasp = rotate_target(self.arm, self.config, target,
@@ -1526,11 +1597,11 @@ class PickPlace:
         pick = target.grasp_tcp
         trial = translated(pick, [0., 0., cfg.trial.lift_m])
         transfer_acc = profile.transfer_acceleration_mm_s2 / 1000.
-        steps = [('observation', pose, profile.observation_mm_s / 1000., transfer_acc) for pose in path[1:]]
+        steps = self._empty_travel_steps('observation', path)
         if self.planned_route is not None:
             steps.extend(self._pregrasp_transit_steps(cartesian_turn_waypoints(camera_pose, target.pregrasp_tcp)))
         else:
-            steps.extend(self._pregrasp_transit_steps([above]))
+            steps.extend(self._empty_travel_steps('pregrasp_transfer', [camera_pose, above]))
             # The nominal Cartesian check models the turn. The live J7
             # command retains its own measured joint and FK checks.
             turns = cartesian_turn_waypoints(above, target.pregrasp_tcp)
@@ -1569,11 +1640,12 @@ class PickPlace:
             seed = self.arm.read_joint_angles()
         # Only the current pick's verified trial can enable a loaded recheck.
         # Anchor every attempt to the same feedback, never a newly shifted grip.
-        held_entry = (direct and not before_grip and trial_record is not None
-                      and screen_transfer is True and self.config.vision.marker_id == 5)
+        held_entry = (direct and not before_grip and (trial_record is not None or motion.mzi_remote_review)
+                      and screen_transfer is True and self.config.remote_review_part)
         if held_entry:
-            if (origin is None or trial_record.marker_id != 5 or not self.object_gripped
-                    or not self.arm.carrying or not self.grasp_verified or not self.lift_completed):
+            if (origin is None or trial_record is None or trial_record.marker_id != self.config.vision.marker_id
+                    or not self.object_gripped or not self.arm.carrying
+                    or not self.grasp_verified or not self.lift_completed):
                 raise ArmError('TRIAL_LIFT_UNVERIFIED')
             seed = trial_record.raised_joints_rad
         first_rate = None
@@ -1709,8 +1781,7 @@ class PickPlace:
                             # Retain the full check and the short stops when
                             # rebuilding from the measured trial-lift pose.
                             self._transfer_review = True
-                    if (screen_transfer and self.config.vision.marker_id in (4, 5)
-                            and self.config.grasp.symmetric_180
+                    if (screen_transfer and self.config.screen_symmetric_transfer
                             and not all(row.get('static_tcp_queried') is True for row in checks)):
                         raise ArmError('CONTROLLER_PREVIEW_INCOMPLETE')
                     if (not transfer or ((screen_transfer or transfer[-1]['joint_span_deg'] >= JOINT_SPAN_DEG)
@@ -1745,16 +1816,28 @@ class PickPlace:
         self.arm.check_workspace(current)
         failures = []
         pending = None
-        for flipped in (preferred, not preferred):
+        flips = (preferred, not preferred)
+        if self.config.motion.mzi_sim_control:
+            from .sim_sequence import ranked_flips
+            changed = (self.planned_observation_yaw is None or
+                       abs(wrap_yaw(yaw_of(current) - self.planned_observation_yaw)) > np.deg2rad(2.))
+            turn = wrap_yaw(yaw_of(current) - yaw_of(target.grasp_tcp) + (np.pi if preferred else 0.))
+            if changed or abs(seed[6] + turn) > np.deg2rad(240.):
+                flips = ranked_flips(current, target.grasp_tcp, preferred, start_j7_rad=seed[6])
+            self.emit(dict(stage='pregrasp_rotation', event='measured_flip_order',
+                           planned_flip=preferred, view_changed=changed, candidates=list(flips),
+                           measured_j7_deg=float(np.degrees(seed[6]))))
+        for flipped in flips:
             pick = opposite_grasp(target.grasp_tcp) if flipped else target.grasp_tcp
             trial = translated(pick, [0., 0., self.config.trial.lift_m])
             geometry = self._placement_geometry(trial, pick, np.linalg.solve(pick, marker))
             end = geometry[2]
-            info = dict(stage='pregrasp_rotation', flipped=flipped, preferred=preferred,
+            info = dict(stage='pregrasp_rotation', marker_id=self.config.vision.marker_id,
+                        flipped=flipped, preferred=preferred,
                         pickup_yaw_deg=float(np.rad2deg(yaw_of(pick))),
                         transfer_yaw_deg=float(np.rad2deg(yaw_of(end))),
                         target_tcp_m=end.tolist(), measured_start_joints_rad=seed.tolist())
-            # For remote ID05 the sweep checks the endpoint in sequence.
+            # For eligible remote paths the sweep checks the endpoint in sequence.
             # A standalone query from the pickup cannot see that predecessor.
             try:
                 if not self.arm.remote_splitter(current, end):
@@ -1794,7 +1877,7 @@ class PickPlace:
             self.emit(dict(info, event='splitter_grasp_selected', style=style))
             return flipped
         last = failures[-1]
-        last.args = (f'{last}。分光器两种对称夹法均未通过，未转腕、未下降。'
+        last.args = (f'{last}。ID{self.config.vision.marker_id:02d} 两种对称夹法均未通过，未转腕、未下降。'
                      f'首选夹法被拒原因为 {failures[0]}。',)
         raise last
 
@@ -1819,7 +1902,7 @@ class PickPlace:
             path = self._placement_steps((lift, travel, end, *tail), trial)
             steps = bound_pick_steps(origin, [*prefix, *path], self.config.motion, measured_entry=True)
             vetoes = []
-            options = {'lower_vetoes': vetoes} if self.arm.direct_planning and self.config.vision.marker_id == 5 else {}
+            options = {'lower_vetoes': vetoes} if self.arm.direct_planning and self.config.remote_review_part else {}
             try:
                 rows = self.arm._continuous_chain(origin, wrist.goal, steps, live=False, screen_transfer=True, **options)
             except ArmError as error:
@@ -1856,7 +1939,8 @@ class PickPlace:
         if attempts == 0:
             limited = True
             message = f'{phase}从实测姿态查询搬运终点被拒，已跳过共用此终点的绕行路线。'
-        elif before_grip and self.config.vision.marker_id in (4, 5) and error.code == 'TCP_LIMIT':
+        elif (before_grip and error.code == 'TCP_LIMIT'
+              and (self.config.vision.marker_id in (4, 5) or self.config.screen_symmetric_transfer)):
             self._check_cancel()
             self.arm._check_start(origin, seed)
             try:
@@ -1886,8 +1970,9 @@ class PickPlace:
             first = self._transfer_preference
             routes = {first: routes[first], **routes}
         seed = self.arm.read_joint_angles()
-        remote = self.arm.remote_splitter(origin, target) if self.config.vision.marker_id == 5 else False
-        if self.config.vision.marker_id in (4, 5) and (remote or self._transfer_screened or needs_screen(lift, target)):
+        remote = self.config.remote_review_part and self.arm.remote_splitter(origin, target)
+        if (self.config.vision.marker_id in (4, 5) or self.config.screen_symmetric_transfer) and (
+                remote or self._transfer_screened or needs_screen(lift, target)):
             self._checked_stages.clear()
             self._checked_vertical.clear()
             self._motion_watch(not before_grip)

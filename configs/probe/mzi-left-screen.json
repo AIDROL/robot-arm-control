@@ -1,0 +1,219 @@
+{
+  "schema_version": "hardware-problem-v1",
+  "description": "USB MZI reflected across Base Y. Laser at negative X. Screen Near at positive X. All six movable.",
+  "assembly_order": [
+    1,
+    2,
+    4,
+    5,
+    21,
+    22
+  ],
+  "registration_status": "unconfirmed",
+  "camera_crosscheck_verified": false,
+  "marker_dictionary": "DICT_4X4_50",
+  "overhead": {
+    "camera_index": 0,
+    "exposures_us": [
+      70000,
+      50000,
+      100000
+    ],
+    "base_mounting_height_mm": 8.0
+  },
+  "workflow": {
+    "speed_scale": 2.0,
+    "scene_match_xy_mm": 4.0,
+    "scene_match_yaw_deg": 3.0
+  },
+  "markers": {
+    "1": {
+      "role": "laser",
+      "target": {
+        "x_mm": -405,
+        "y_mm": -330,
+        "yaw_deg": 0
+      },
+      "base_size_mm": [
+        80,
+        80
+      ],
+      "marker_size_mm": 60,
+      "height_above_table_mm": 200.278888,
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -15.9
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "height_source": "D435 plan_grasp, private events.jsonl, Base Z 192.278888 + 8 mm base mounting plate. Coarse localization only."
+    },
+    "2": {
+      "role": "detector",
+      "target": {
+        "x_mm": 115,
+        "y_mm": -480,
+        "yaw_deg": 180
+      },
+      "base_size_mm": null,
+      "marker_size_mm": 60,
+      "height_above_table_mm": 201.315880,
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -40
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "height_source": "D435 plan_grasp, private events.jsonl, Base Z 193.315880 + 8 mm base mounting plate. Coarse localization only.",
+      "base_radius_mm": 75,
+      "base_radius_source": "Michelson M02 ID02 occupancy disk, unchanged fixture per operator. Check actual envelope before START."
+    },
+    "4": {
+      "role": "splitter",
+      "target": {
+        "x_mm": -245,
+        "y_mm": -330,
+        "yaw_deg": 0
+      },
+      "base_size_mm": [
+        80,
+        80
+      ],
+      "marker_size_mm": 60,
+      "height_above_table_mm": 197.33,
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -40
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "height_source": "C02 survey, Base Z 189.33 mm"
+    },
+    "5": {
+      "role": "splitter",
+      "target": {
+        "x_mm": -45,
+        "y_mm": -480,
+        "yaw_deg": 0
+      },
+      "base_size_mm": [
+        80,
+        80
+      ],
+      "marker_size_mm": 60,
+      "height_above_table_mm": 198.014,
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -40
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "height_source": "D435 20261222T044840492178Z, Base Z 190.014 + 8 mm mounting plate. Coarse localization only."
+    },
+    "21": {
+      "role": "reference_mirror",
+      "target": {
+        "x_mm": -45,
+        "y_mm": -330,
+        "yaw_deg": -135
+      },
+      "base_size_mm": [
+        100,
+        91
+      ],
+      "marker_size_mm": 60,
+      "height_above_table_mm": 200.27,
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -40
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "height_source": "M02 measured-ID21, Base Z 192.27 mm"
+    },
+    "22": {
+      "role": "adjustable_mirror",
+      "target": {
+        "x_mm": -245,
+        "y_mm": -480,
+        "yaw_deg": 45
+      },
+      "base_size_mm": [
+        100,
+        91
+      ],
+      "marker_size_mm": 60,
+      "height_above_table_mm": 198.301047,
+      "grasp_yaw_adjustment_deg": 0.0,
+      "grasp": {
+        "marker_to_pinch_mm": [
+          0,
+          0,
+          -40
+        ],
+        "open_mm": 75,
+        "close_mm": 50,
+        "speed_mm_s": 25,
+        "force": 25
+      },
+      "height_source": "D435 plan_grasp, private events.jsonl, Base Z 190.301047 + 8 mm base mounting plate. Coarse localization only."
+    }
+  },
+  "workspace_mm": {
+    "x": [
+      -550,
+      550
+    ],
+    "y": [
+      -575,
+      -250
+    ]
+  },
+  "camera_source": "usb",
+  "network": {
+    "hik_url": "http://overhead.invalid:8001/",
+    "d435_url": "http://wrist.invalid:8002/"
+  },
+  "screen_positions": {
+    "near": {
+      "x_mm": 115,
+      "y_mm": -480,
+      "yaw_deg": 180
+    },
+    "far": {
+      "x_mm": 265,
+      "y_mm": -480,
+      "yaw_deg": 180
+    }
+  }
+}

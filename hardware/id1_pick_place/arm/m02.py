@@ -4,7 +4,8 @@ from math import atan2, dist, hypot, isfinite, sqrt
 
 from scipy.spatial.transform import Rotation
 
-from .geometry import transform
+from .geometry import ArmError, OBSERVATION_TCP_Z_M, transform
+from .problem import HARDWARE_PROBLEM, base_radius, follows_constraints, order_constraints, scene_inventory
 
 # Approximate disks about the top tags: 80x80, 100x91, offset screen,
 # and the legacy allowance for the spare. This is a tabletop occupancy filter only.
@@ -21,7 +22,7 @@ def base_sweep_rad(start_xy, end_xy):
     return atan2(abs(x * v - y * u), x * u + y * v)
 
 
-def max_empty_sweep_rad(problem, observations, start, order):
+def max_empty_sweep_rad(problem, observations, start, order, *, photo_return=False):
     """Estimate unloaded transitions using tag centres, including the final park."""
     previous = start[:2, 3] * 1000.
     peak = 0.
@@ -29,24 +30,78 @@ def max_empty_sweep_rad(problem, observations, start, order):
         peak = max(peak, base_sweep_rad(previous, observations[marker_id]['xy_mm']))
         target = problem['markers'][str(marker_id)]['target']
         previous = target['x_mm'], target['y_mm']
+    if photo_return:
+        for point in photo_route(previous):
+            peak = max(peak,base_sweep_rad(previous,point))
+            previous = point
+        return peak
     return max(peak, base_sweep_rad(previous, park_pose()[:2, 3] * 1000.))
 
 
-def pickup_reach_warnings(observations):
+def vertical_reach_bound_mm():
     # Nominal xarm7_nohand.xml dimensions. For vertical TCP at Z=400,
-    # shoulder-to-wrist reach bounds the XY radius. This is an advisory
-    # estimate only. The controller decides reachability using calibrated IK.
+    # shoulder-to-wrist reach bounds the XY radius. USB MZI reserves a
+    # refinement margin inside this estimate. Controller IK is still required.
     links = hypot(293., 52.5) + hypot(342.5, 77.5)
     dz = 400. + 172. + 97. - 267.
-    radius = 76. + sqrt(links**2 - dz**2)
+    return 76. + sqrt(links**2 - dz**2)
+
+
+def mzi_view_rejection(config, path):
+    """Veto only impossible USB Z400 view waypoints, never certify a path."""
+    motion = config.motion
+    if not (getattr(motion, 'mzi_sim_control', False) or motion.mzi_pickup_margin
+            or motion.mzi_remote_review):
+        return None
+    marker = config.vision.marker_id
+    if (marker not in (1, 2, 4, 5, 21, 22) or motion.transfer_tcp_z_mm != 400.
+            or config.robot.tcp_offset_mm_deg != (0., 0., 172., 0., 0., 0.)):
+        return None
+
+    # The measured origin isn't a new command. Include a stationary goal
+    # if _path_to coalesced it with the start. Inspect detours as well as
+    # the view itself; the calibrated camera offset can put either outside.
+    bound = vertical_reach_bound_mm()
+    for pose in path[1:] or path:
+        if (abs(pose[2, 3] - OBSERVATION_TCP_Z_M) > 1e-9
+                or abs(pose[2, 2] + 1.) > 1e-9 or hypot(*pose[:2, 2]) > 1e-9):
+            continue
+        radius = 1000. * hypot(*pose[:2, 3])
+        if not isfinite(radius) or radius > bound:
+            return ArmError('OBSERVATION_REACH_LIMIT',
+                            f'ID{marker:02d} Z400 竖直观察路径半径 {radius:.2f} mm，'
+                            f'TCP172 理论上界 {bound:.2f} mm')
+    return None
+
+
+# Existing camera-refinement reserve, not a controller limit.
+PICKUP_RESERVE_MM = 15.
+
+
+def pickup_reach_warnings(observations):
+    radius = vertical_reach_bound_mm()
     notes = []
     for marker_id, row in observations.items():
         r = hypot(*row['xy_mm'])
         # Previous D435 refinements differed from Hik by up to ~14 mm.
-        if radius - r < 15.:
+        if radius - r < PICKUP_RESERVE_MM:
             notes.append(f'ID{marker_id:02d} 取料半径 {r:.1f} mm，接近或超过 Z400 竖直姿态理论上界 '
                          f'{radius:.1f} mm。精定位后可能无解，建议启动前向基座方向调整并重新拍照。')
     return notes
+
+
+def require_mzi_pickup_margin(observations, source):
+    """Reject the Z400 / TCP172 extension band before a USB batch or a wrist transfer."""
+    bound = vertical_reach_bound_mm()
+    for marker_id, row in observations.items():
+        radius = hypot(*row['xy_mm'])
+        if not isfinite(radius):
+            raise ArmError('INVALID_PICKUP_POSITION', f'{source} ID{marker_id:02d}')
+        if bound - radius < PICKUP_RESERVE_MM:
+            raise ArmError('PICKUP_REACH_MARGIN',
+                           f'{source} ID{marker_id:02d} 取料半径 {radius:.1f} mm，'
+                           f'Z400 模型剩余 {bound-radius:.1f} mm，低于 {PICKUP_RESERVE_MM:g} mm 预留量。'
+                           '请在现场安全隔离后将取料点向基座内移，并重新核对六标和净空。')
 
 
 def park_pose():
@@ -56,36 +111,28 @@ def park_pose():
                      [-.159, -.386, .400])
 
 
+def _occupancy_radius(marker_id, spec, *, legacy):
+    if legacy and marker_id in RADII_MM:
+        if marker_id == 5 and spec.get("base_size_mm") == [80, 80] and spec.get("role") == "splitter":
+            return RADII_MM[4]
+        if "base_size_mm" not in spec:
+            return RADII_MM[marker_id]
+        return max(RADII_MM[marker_id], base_radius(marker_id, spec))
+    return base_radius(marker_id, spec)
+
+
 def _points(problem, observations):
     ids = problem['assembly_order']
-    removed = problem.get('removed_marker')
-    if removed is not None:
-        if removed.get('marker_id') != 4 or 'spare_marker' in problem:
-            raise ValueError('五标方案只允许移走 ID04，且不能同时指定备用件')
-        splitter = 5
-    else:
-        spare = problem.get('spare_marker', {}).get('marker_id')
-        if type(spare) is not int or spare not in (4, 5):
-            raise ValueError('备用分光立方体必须为 ID04 或 ID05')
-        splitter = 5 if spare == 4 else 4
-    radii = RADII_MM
-    if splitter == 5:
-        if ('fixed_screen' in problem or problem['markers'].get('5', {}).get('role') != 'splitter'
-                or problem['markers']['5'].get('base_size_mm') != [80, 80]):
-            raise ValueError('缺少 ID05 分光立方体底座确认')
-        # Operator confirmed identical 80 x 80 bases for this substitution.
-        radii = {**RADII_MM, 5: RADII_MM[4]}
-        if removed is not None:
-            del radii[4]
-    expected = {1, splitter, 21, 22}
-    if 'fixed_screen' not in problem:
-        expected.add(2)
-    elif problem['fixed_screen']['marker_id'] != 2:
-        raise ValueError('固定光屏必须是 ID02')
-    if (len(ids) != len(expected) or set(ids) != expected or any(type(i) is not int for i in ids)
-            or set(problem['markers']) != {str(i) for i in expected}
-            or set(observations) != set(radii)):
-        raise ValueError(f'本轮分光器 ID{splitter:02d}，请核对任务和全部在场标记 {sorted(radii)}')
+    inventory = scene_inventory(problem)
+    if set(observations) != set(inventory):
+        raise ValueError(f'请核对任务和全部在场标记 {sorted(inventory)}')
+    legacy = problem.get("schema_version") != HARDWARE_PROBLEM
+    if legacy and 5 in ids:
+        splitter = inventory[5]
+        if splitter.get("role") != "splitter" or splitter.get("base_size_mm") != [80, 80]:
+            raise ValueError("缺少 ID05 分光立方体底座确认")
+    radii = {i: _occupancy_radius(i, spec, legacy=legacy)
+             for i, spec in inventory.items()}
     source = {k: row['xy_mm'] for k, row in observations.items()}
     target = {}
     for k in ids:
@@ -141,27 +188,41 @@ def validate_order(problem, observations, order, *, pending=None):
     source, target, radii = _points(problem, observations)
     if sorted(order) != sorted(_pending_ids(problem, pending)):
         raise ValueError('预检顺序与待搬运清单不符')
+    if not follows_constraints(order, order_constraints(problem)):
+        raise ValueError('预检顺序违反配置中的先后约束')
     reason = _blocked(source, target, order, radii)
     if reason:
         raise ValueError(reason)
 
 
-def ranked_orders(problem, observations, start, *, pending=None):
+def photo_route(last):
+    from .photo_pose import photo_pose
+    return ([(279.,-260.)] if last[1]<-200. else []) + [photo_pose()[:2,3]*1000.]
+
+
+def ranked_orders(problem, observations, start, *, pending=None, photo_return=False):
     source, target, radii = _points(problem, observations)
     ids = _pending_ids(problem, pending)
+    constraints = order_constraints(problem)
     if not ids:
         return [(0., ())]
     park = park_pose()[:2, 3] * 1000.
     candidates = []
+    last_conflict = None
     for order in permutations(ids):
+        if not follows_constraints(order, constraints):
+            continue
         reason = _blocked(source, target, order, radii)
         if reason:
+            last_conflict = reason
             continue
         # Loaded XY spans are order-independent. Use empty travel as a
         # ranking heuristic; only the subsequent controller check selects a plan.
-        travel = dist(start[:2, 3] * 1000., source[order[0]]) + dist(target[order[-1]], park)
+        last = target[order[-1]]
+        tail = [last, *(photo_route(last) if photo_return else [park])]
+        travel = dist(start[:2, 3] * 1000., source[order[0]]) + sum(dist(a,b) for a,b in zip(tail,tail[1:]))
         travel += sum(dist(target[a], source[b]) for a, b in zip(order, order[1:]))
         candidates.append((travel, order))
     if not candidates:
-        raise ValueError(f'无可用顺序，最后一次冲突为 {reason}，请检查目标区和相互占位')
+        raise ValueError(f'无可用顺序，最后一次冲突为 {last_conflict}，请检查目标区和相互占位')
     return sorted(candidates, key=lambda item: item[0])

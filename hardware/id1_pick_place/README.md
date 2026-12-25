@@ -93,3 +93,7 @@ Each run is saved under `logs/`. Find batch preflight results in `*-batch-plan/p
 For an adaptive measured batch, a first-leg speed rejection (24) permits one identical check-only request after verifying the start pose, joint seed, controller readiness and tool setup. In direct mode this applies to the first clearance descent or the first lift after ID05's verified trial. While holding the part, the planner checks G2 status, current and opening against the trial grip. If 30 mm/s fails twice, the affected vertical stage can switch to 20 mm/s and the full review must restart from step one. Each speed allows only one identical recheck. A timeout, a later rejection, a change of state or a failed motion command stops execution. The controller never receives a retry of an actual motion command. The loaded entry retry has only been tested offline.
 
 The number of rejected observation paths is a count. Inspect the per-path TCP and joint-limit reasons in the preflight event separately from the SDK preview subcode.
+
+### MZI USB development
+
+See the [six-part development guide](../../docs/mzi-usb-development.md) for the current layout, offline tests and deployment prerequisites.

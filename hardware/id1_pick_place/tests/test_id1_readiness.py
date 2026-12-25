@@ -191,7 +191,13 @@ def test_run_checks_settled_controller_before_localization(
 @pytest.mark.parametrize("fault", [None, "preview", "missing_start_context", "missing_scan",
                                    "yaw", "style", "short_legs", "not_ready"])
 def test_direct_engine_requires_confirmed_batch_context(monkeypatch, tmp_path, fault):
-    job = id1_task.ROOT / "config/site/profiles/C02/batch/task-id01.json"
+    # The USB package deliberately excludes the old C02 site installation.
+    # Isolate this simulated authorization from both site and camera profiles.
+    job = Path(__file__).parent / "fixtures/c02-task-id01.json"
+    profile = yaml.safe_load((id1_task.LOCAL / "hardware-tcp172.yaml").read_text())
+    profile["safety"].update(arm_motion_enabled=True, gripper_motion_enabled=True)
+    monkeypatch.setattr(id1_task, "SESSION_HARDWARE", SimpleNamespace(get=lambda: yaml.safe_dump(profile)))
+    monkeypatch.setattr(XArm, "connect", Mock(side_effect=AssertionError("offline only")))
     monkeypatch.setattr(id1_task, "ROOT", tmp_path)
     engine = Mock(return_value=0)
     check = Mock(return_value=fault != "not_ready")

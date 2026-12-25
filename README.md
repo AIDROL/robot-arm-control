@@ -1,3 +1,7 @@
+## MZI USB control · six components
+
+See the [MZI developer guide](docs/mzi-usb-development.md) for the current six-part layout, offline regression suite and site prerequisites. The Michelson workflow below uses a separate layout and entry point.
+
 # Michelson Sim-to-Real
 
 This project uses an xArm 7, a G2 gripper, an overhead Hikrobot camera, and a wrist-mounted D435 to assemble a Michelson interferometer. The probe workflow places mirror mounts 22 and 21 and beam splitter 04. The local [C02 and M02 bench profiles](hardware/id1_pick_place/CONTROL.md) also support laser 01 and screen 02. The updated screen grasp is 40 mm below the measured top tag and awaits supervised verification. The Isaac simulation includes the complete optical layout and fixed FAT alignment.

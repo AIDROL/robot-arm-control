@@ -34,6 +34,11 @@ def select_target(arm, config, observation, sample):
                          grasp.yaw_adjustment_rad)
     horizontal = sample[0].copy()
     horizontal[:2, 3] = target.pregrasp_tcp[:2, 3]
+    if config.motion.mzi_pickup_margin:
+        # Evaluate measured TCP XY before even sending a feasibility query
+        # for the outstretched pose, and before any pregrasp transfer or turn.
+        from .m02 import require_mzi_pickup_margin
+        require_mzi_pickup_margin({config.vision.marker_id: {'xy_mm': horizontal[:2, 3]*1000.}}, 'D435 精定位')
     arm.check_path([sample[0], horizontal])
     return horizontal, target
 
@@ -51,7 +56,8 @@ def rotate_target(arm, config, target, emit, monitor, *, manual=False, confirm=N
         options.append(opposite_grasp(target.pregrasp_tcp))
         if flipped is not None:
             options = [options[int(flipped)]]
-    settled, chosen = arm.rotate_j7(options, emit, monitor, manual=manual, confirm=confirm)
+    kwargs = {'empty_pregrasp': True} if config.motion.mzi_fast_empty else {}
+    settled, chosen = arm.rotate_j7(options, emit, monitor, manual=manual, confirm=confirm, **kwargs)
     grasp = target.grasp_tcp.copy()
     grasp[:3, :3] = chosen[:3, :3]
     return settled, grasp

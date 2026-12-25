@@ -7,8 +7,9 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from simulation.mujoco.michelson_experiment import load_layout, make_scene
-from simulation.mujoco.housing_profile import STL
+from hardware.id1_pick_place.arm.problem import (HARDWARE_PROBLEM, base_radius, fixed_markers,
+                                                order_constraints, scene_inventory, spare_markers)
+from hardware.id1_pick_place.bench_handoff import pose_values
 
 
 LAYOUT = Path(__file__).resolve().parents[1] / "configs/optical_setups/michelson_fixed_fat.json"
@@ -32,6 +33,8 @@ def finite(value, shape, name):
 
 
 def simulation_targets(layout):
+    from simulation.mujoco.michelson_experiment import load_layout, make_scene
+
     config, body_targets = load_layout(layout)
     model = make_scene(config, body_targets)
     base = model.body("link_base")
@@ -174,6 +177,27 @@ def plan(layout=LAYOUT, site=None, *, swap_mirrors=False):
     return report
 
 
+def hardware_targets(site):
+    """Read marker poses already expressed in the robot base frame."""
+    inventory = scene_inventory(site)
+    order_constraints(site)
+    if site.get("marker_dictionary") != "DICT_4X4_50":
+        raise ValueError("硬件目标需要 DICT_4X4_50 标记")
+    rows = {}
+    for marker_id in site["assembly_order"]:
+        spec = inventory[marker_id]
+        row = {"marker_id": marker_id, "role": spec["role"]}
+        target = spec.get("target")
+        if target is not None:
+            keys = ("x_mm", "y_mm", "yaw_deg")
+            if (not isinstance(target, dict) or set(target) != set(keys)
+                    or any(type(target[k]) not in (float, int) or not np.isfinite(target[k]) for k in keys)):
+                raise ValueError(f"ID{marker_id:02d} 目标 XY 和偏航角必须是有限数值")
+            row["target"] = {k: float(target[k]) for k in keys}
+        rows[str(marker_id)] = row
+    return {"frame": "xarm_base", "components": rows}
+
+
 def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smooth=False, transit_only=False):
     """Export tasks for measured parts with the requested motion speed scale."""
     if not 1. <= speed_scale <= 3.:
@@ -183,6 +207,19 @@ def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smoot
         problems.append("相机交叉验证尚未通过")
     if site.get("registration_status") != "confirmed":
         problems.append("实机布局基准尚未确认")
+    if site.get("schema_version") == HARDWARE_PROBLEM:
+        missing_targets = [f"ID{row['marker_id']:02d}" for row in report["components"].values()
+                           if "target" not in row]
+        if missing_targets:
+            problems.append(f"缺少基座坐标目标位姿 {'、'.join(missing_targets)}")
+        if problems:
+            raise ValueError("；".join(problems))
+        for marker_id, spec in scene_inventory(site).items():
+            base_radius(marker_id, spec)
+        for spec in fixed_markers(site):
+            pose_values(spec, spec["marker_id"])
+        for spec in spare_markers(site):
+            finite(spec["base_z_mm"], (), "spare marker height")
     tasks = {}
     for row in report["components"].values():
         marker_id = row.get("marker_id")
@@ -260,7 +297,7 @@ def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smoot
     if problems:
         raise ValueError("；".join(problems))
     if not tasks or (selected is not None and set(selected) != set(tasks)):
-        raise ValueError('选中的 ID 不在 Michelson problem 中')
+        raise ValueError('选中的 ID 不在实验配置中')
     directory.mkdir(parents=True, exist_ok=False)
     for marker_id, job in tasks.items():
         (directory / f"task-id{marker_id:02d}.json").write_text(
@@ -307,6 +344,9 @@ def check_captured_pickup_reach(model, site, observations, order):
 
 def isaac_capture_config(snapshot, report, site, selected=None, layout=LAYOUT):
     """Place the measured optical centers and body headings in the Isaac scene."""
+    from simulation.mujoco.housing_profile import STL
+    from simulation.mujoco.michelson_experiment import load_layout, make_scene
+
     if site.get('registration_status') != 'confirmed':
         raise ValueError('Isaac capture requires the measured bench registration')
     config, targets = load_layout(layout)
@@ -412,7 +452,7 @@ def isaac_capture_config(snapshot, report, site, selected=None, layout=LAYOUT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--problem", type=Path, help="Michelson problem JSON used by hardware and Isaac")
+    source.add_argument("--problem", type=Path, help="Hardware or Michelson problem JSON")
     source.add_argument("--site", type=Path, help="Legacy measured bench JSON")
     parser.add_argument("--swap-mirrors", action="store_true", help="Use ID 22 in the reference arm")
     parser.add_argument("--write-tasks", type=Path, help="Export verified part tasks into a new directory")
@@ -432,11 +472,16 @@ def main():
         parser.error("--snapshot requires --write-isaac-config")
     try:
         site = json.loads(site_path.read_text(encoding="utf-8")) if site_path else None
-        if args.problem and site.get('schema_version') != 'michelson-problem-v1':
-            raise ValueError('Unknown Michelson problem schema')
-        layout = (site_path.resolve().parent / site['simulation_layout']
-                  if args.problem else LAYOUT)
-        report = plan(layout=layout, site=site, swap_mirrors=args.swap_mirrors)
+        if args.problem and site.get("schema_version") == HARDWARE_PROBLEM:
+            if args.write_isaac_config or args.swap_mirrors:
+                raise ValueError("直接硬件目标仅支持硬件任务导出")
+            report = hardware_targets(site)
+        else:
+            if args.problem and site.get("schema_version") != "michelson-problem-v1":
+                raise ValueError("Unknown problem schema")
+            layout = (site_path.resolve().parent / site["simulation_layout"]
+                      if args.problem else LAYOUT)
+            report = plan(layout=layout, site=site, swap_mirrors=args.swap_mirrors)
         if args.write_isaac_config:
             config = isaac_capture_config(args.snapshot, report, site, args.part, layout)
             with args.write_isaac_config.open('x', encoding='utf-8') as out:
@@ -448,7 +493,7 @@ def main():
             print(f"抓放任务已写入 {args.write_tasks}")
         else:
             print(json.dumps(report, indent=2))
-    except (KeyError, ValueError, OSError) as error:
+    except (KeyError, TypeError, ValueError, OSError) as error:
         parser.error(str(error))
 
 

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Read a saved layout without opening any camera or controller.
+set -euo pipefail
+repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+hardware_dir="$repo_dir/hardware/id1_pick_place"
+task_python=${ROBOT_ARM_PYTHON:-}
+if [[ -z "$task_python" && -r "$hardware_dir/config/local/python" ]]; then
+    IFS= read -r task_python < "$hardware_dir/config/local/python" || true
+fi
+unset PYTHONPATH
+export PYTHONDONTWRITEBYTECODE=1
+exec "${task_python:-python3}" "$hardware_dir/library_plan.py" "$@"

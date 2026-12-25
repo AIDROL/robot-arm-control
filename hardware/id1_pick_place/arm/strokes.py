@@ -89,8 +89,9 @@ def strokes(points, legs, acceleration):
         raise ArmError('CONTROLLER_PREVIEW_PATH_CHANGED')
     result, via = [], []
     for checked, (goal, rate) in zip(points, legs):
+        expected_acc = acceleration(rate) if callable(acceleration) else acceleration
         if (not np.array_equal(checked.pose, goal) or rate != checked.speed
-                or acceleration != checked.acceleration or (via and via[-1].speed != rate)):
+                or expected_acc != checked.acceleration or (via and via[-1].speed != rate)):
             raise ArmError('CONTROLLER_PREVIEW_PATH_CHANGED')
         if checked.through:
             via.append(checked)

@@ -12,3 +12,12 @@ MUJOCO_LOG.TXT
 
 # Private bench deployment contains local calibration and hardware settings.
 /dist/
+
+# MZI deployment evidence, local model and bench handoff
+/.venv-mzi/
+/diagnostics/
+/hardware/id1_pick_place/arm/mzi_fk.json
+/USB视觉调试.md
+/MZI-交接说明.md
+*.env
+.env.*

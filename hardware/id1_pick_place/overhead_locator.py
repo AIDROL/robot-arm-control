@@ -160,6 +160,13 @@ def preserve_exposure(camera, call, params):
 
 @contextmanager
 def hik_preview_source(camera_index, exposure_us):
+    from os import environ
+    if url := environ.get('MZI_HIK_URL'):
+        from contextlib import closing
+        from arm.network_camera import hik_frames
+        with closing(hik_frames(url)) as frames:
+            yield lambda: next(frames)
+        return
     from hik_capture import HikCapture, _call, params
 
     with HikCapture(camera_index, software_trigger=True) as camera, preserve_exposure(camera, _call, params):
@@ -173,6 +180,14 @@ def hik_preview_source(camera_index, exposure_us):
 
 
 def capture_overhead(camera_index, exposures):
+    from os import environ
+    if url := environ.get('MZI_HIK_URL'):
+        from contextlib import closing
+        from arm.network_camera import hik_frames
+        with closing(hik_frames(url)) as stream:
+            for index, _ in enumerate(exposures, 1):
+                yield next(stream), None, index
+        return
     # Load the vendor SDK only for the commands that actually acquire a Hik image.
     from hik_capture import HikCapture, _call, params
 
@@ -186,10 +201,14 @@ def capture_overhead(camera_index, exposures):
                 yield frame, exposure, int(metadata.frame_id)
 
 
-def locate_many(locators, camera_index, exposures, out, *, excluded=()):
+def locate_many(locators, camera_index, exposures, out, *, excluded=(), keep_full=False):
     readings = {locator.marker_id: [] for locator in locators}
-    preview, best_count = None, 0
+    preview, full, best_count = None, None, 0
     for frame, exposure, frame_id in capture_overhead(camera_index, exposures):
+        if keep_full and exposure is not None:
+            name = out / f'hik-{exposure}.png'
+            if not cv2.imwrite(str(name), frame, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                raise OSError(f"无法保存 {name}")
         try:
             measured = measure_markers(locators, frame, excluded=excluded) if excluded else measure_markers(locators, frame)
         except ValueError as error:
@@ -199,11 +218,13 @@ def locate_many(locators, camera_index, exposures, out, *, excluded=()):
                 raise OSError(f"{error}，无法保存海康诊断图") from error
             record = dict(error=str(error), exposure_us=exposure, frame_id=frame_id, image=image.name)
             (out / 'capture-error.json').write_text(json.dumps(record, ensure_ascii=False) + "\n")
-            raise ValueError(f"{error}，曝光 {exposure:g} µs，原图 {image}") from error
+            raise ValueError(f"{error}，采样 {frame_id}，原图 {image}") from error
         for marker_id, reading in measured.items():
             readings[marker_id].append(dict(reading, exposure_us=exposure, frame_id=frame_id))
         if len(measured) > best_count:
             best_count = len(measured)
+            if keep_full:
+                full = frame
             preview = cv2.resize(frame, (1341, 1012), interpolation=cv2.INTER_AREA)
             scale = np.asarray(preview.shape[1::-1]) / np.asarray(frame.shape[1::-1])
             for reading in measured.values():
@@ -217,6 +238,8 @@ def locate_many(locators, camera_index, exposures, out, *, excluded=()):
     (out / "overhead.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     if preview is not None and not cv2.imwrite(str(out / "overhead.jpg"), preview):
         raise OSError("无法保存海康采图记录")
+    if full is not None and not cv2.imwrite(str(out / "overhead-full.jpg"), full):
+        raise OSError("无法保存全分辨率海康记录")
     return results
 
 

@@ -1,0 +1,62 @@
+{
+  "marker_id": 1,
+  "marker_dictionary": "DICT_4X4_50",
+  "marker_size_mm": 60.0,
+  "target": {
+    "x_mm": 453.36027893997266,
+    "y_mm": -257.6118773130619,
+    "yaw_deg": 173.90257816088115
+  },
+  "source": {
+    "mode": "hik",
+    "manual_xy": {
+      "x_mm": 0.0,
+      "y_mm": 0.0
+    }
+  },
+  "adaptive_observation": true,
+  "motion_speed_limit_mm_s": 40.0,
+  "wrist_speed_deg_s": 10.0,
+  "release_speed_mm_s": 5.0,
+  "grasp_yaw_adjustment_deg": 0.0,
+  "part_grasp": {
+    "marker_to_pinch_mm": [
+      0.0,
+      0.0,
+      -40.0
+    ],
+    "open_mm": 75,
+    "close_mm": 50,
+    "speed_mm_s": 25,
+    "force": 25
+  },
+  "profile": {
+    "observation_mm_s": 40.0,
+    "coarse_mm_s": 15.0,
+    "fine_mm_s": 5.0,
+    "transfer_mm_s": 40.0,
+    "approach_mm_s": 5.0,
+    "trial_mm_s": 5.0,
+    "lift_mm_s": 20.0,
+    "alignment_acceleration_mm_s2": 30.0,
+    "transfer_acceleration_mm_s2": 30.0,
+    "approach_acceleration_mm_s2": 20.0,
+    "lift_acceleration_mm_s2": 30.0,
+    "retreat_mm_s": 40.0,
+    "grasp_clearance_mm_s": 20.0,
+    "split_long_moves": false
+  },
+  "overhead": {
+    "camera_index": 0,
+    "exposures_us": [
+      50000,
+      70000,
+      30000
+    ],
+    "base_mounting_height_mm": 8.0,
+    "marker_plane_z_mm": 195.28
+  },
+  "combine_observation_motion": true,
+  "combine_transfer_motion": true,
+  "clearance_transit_mm_s": 20.0
+}
