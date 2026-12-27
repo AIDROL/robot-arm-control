@@ -3,6 +3,11 @@
 import json
 import math
 
+if __package__:
+    from .arm.problem import assembly_order, scene_marker_ids
+else:
+    from arm.problem import assembly_order, scene_marker_ids
+
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
@@ -10,13 +15,6 @@ def read_json(path):
 
 def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
-
-
-def assembly_order(problem):
-    ids = problem["assembly_order"]
-    if not ids or any(type(marker_id) is not int for marker_id in ids) or len(set(ids)) != len(ids):
-        raise ValueError("assembly_order 必须是非空且无重复的整数 ID 列表")
-    return ids
 
 
 def pose_values(observation, marker_id):
@@ -79,11 +77,7 @@ def check_scene(problem, initial, current):
         raise ValueError("场景复拍阈值必须是正数")
     differences = {}
     mismatches = []
-    checked = list(assembly_order(problem))
-    for key in ("fixed_screen", "spare_marker"):
-        if key in problem and problem[key]["marker_id"] not in checked:
-            checked.append(problem[key]["marker_id"])
-    for marker_id in checked:
+    for marker_id in scene_marker_ids(problem):
         x, y, z, yaw = pose_values(initial[str(marker_id)], marker_id)
         new_x, new_y, new_z, new_yaw = pose_values(current[marker_id], marker_id)
         delta_xy = math.hypot(new_x - x, new_y - y)

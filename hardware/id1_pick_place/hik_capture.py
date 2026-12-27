@@ -10,6 +10,10 @@ from threading import Lock
 import cv2
 import numpy as np
 
+mvs = Path(os.environ.get("MVCAM_SDK_PATH", "/opt/MVS"))
+if (mvs / "lib/64/libMvCameraControl.so").is_file():
+    os.environ.setdefault("MVCAM_COMMON_RUNENV", str(mvs / "lib"))
+    sys.path.append(str(mvs / "Samples/64/Python/MvImport"))
 root = os.getenv("MVCAM_COMMON_RUNENV")
 if root:
     wrapper = str(Path(root) / "Samples" / "Python" / "MvImport")

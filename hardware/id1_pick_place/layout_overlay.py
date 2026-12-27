@@ -27,16 +27,18 @@ def render_layout(image, calibration, report, table_z_mm):
              "adjustable_mirror": "Mirror", "laser": "Laser  RESERVED", "detector": "Screen  RESERVED"}
     centers = {role: np.array([row["target"]["x_mm"], row["target"]["y_mm"]]) if "target" in row
                else np.asarray(row["optical_center_base_xy_mm"]) for role, row in components.items()}
-    origin = components["splitter"]["optical_center_base_xy_mm"]
+    direct_targets = report.get("frame") == "xarm_base"
     for role, row in components.items():
-        if role != "splitter":
+        if not direct_targets and role != "splitter":
+            origin = components["splitter"]["optical_center_base_xy_mm"]
             a, b = project([origin, row["optical_center_base_xy_mm"]])
             cv2.line(photo, tuple(a), tuple(b), (55, 55, 55), 4, cv2.LINE_AA)
             cv2.line(photo, tuple(a), tuple(b), (210, 210, 210), 1, cv2.LINE_AA)
     outside = []
     for role, xy in centers.items():
         target = components[role].get("target")
-        label = names[role]
+        row_label = components[role].get("role", role)
+        label = row_label.replace("_", " ").title() if direct_targets else names[role]
         if "marker_id" in components[role]:
             label = f"ID {components[role]['marker_id']:02d}  {label}"
         coordinates = f"({xy[0]:.0f}, {xy[1]:.0f}) mm"
@@ -60,7 +62,8 @@ def render_layout(image, calibration, report, table_z_mm):
         label_y = y - 30 if y > 90 else y + 29
         text(label, (label_x, label_y), .47, color)
         text(coordinates, (label_x, label_y + 18), .47, color)
-    text("Michelson targets projected onto tabletop | arrows show marker +X", (16, 26), .55)
+    title = "Assembly" if direct_targets else "Michelson"
+    text(f"{title} targets projected onto tabletop | arrows show marker +X", (16, 26), .55)
     for i, label in enumerate(outside, 1):
         text(f"Outside camera frame: {label}", (16, height - 10 - (i - 1) * 19), .47)
     return photo

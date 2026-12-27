@@ -39,9 +39,15 @@ class FreshFrames:
         self.last_timestamp = -np.inf
 
     def capture(self, settled_at, timeout=2.):
+        fetch = getattr(self.camera, "capture_after", None)
+        if fetch is not None:
+            return self._check(fetch(settled_at, timeout), settled_at)
         return self._check(self.camera.capture(timeout), settled_at)
 
     def capture_rgb(self, settled_at, timeout=2.):
+        fetch = getattr(self.camera, "capture_after", None)
+        if fetch is not None:
+            return self._check(fetch(settled_at, timeout, rgb_only=True), settled_at)
         return self._check(self.camera.capture_rgb(timeout), settled_at)
 
     def _check(self, frame, settled_at):
@@ -342,18 +348,47 @@ class D435:
 
     def capture_rgb(self, timeout):
         """Capture color independently of depth delivery."""
-        deadline = monotonic() + max(0., timeout)
-        self._acquire_until(self._rgb_lock, deadline)
-        try:
-            return self._capture_rgb(timeout, deadline)
-        finally:
-            self._rgb_lock.release()
+        return self._read(timeout, rgb_only=True)
 
-    def _capture_rgb(self, timeout, deadline):
+    def capture(self, timeout):
+        return self._read(timeout, rgb_only=False)
+
+    def capture_after(self, settled_at, timeout, *, rgb_only=False):
+        """Skip valid queued exposures from before the arm settled."""
+        if not np.isfinite(settled_at):
+            raise ArmError("STALE_FRAME", "invalid settled barrier")
+        return self._read(timeout, rgb_only=rgb_only, settled_at=settled_at)
+
+    def _read(self, timeout, *, rgb_only, settled_at=None):
+        deadline = monotonic() + max(0., timeout)
+        lock, read = (self._rgb_lock, self._capture_rgb) if rgb_only else (self._rgbd_lock, self._capture)
+        self._acquire_until(lock, deadline)
+        try:
+            # Keep one clock reference, stream generation and deadline while
+            # draining the queue. Never retry an invalid frame or SDK error.
+            wall_before, monotonic_before = time(), monotonic()
+            generation = self._generation
+            skipped = False
+            while True:
+                try:
+                    frame = read(deadline, wall_before, monotonic_before, generation)
+                except ArmError as error:
+                    if skipped and error.code == "CAMERA_TIMEOUT":
+                        raise ArmError("STALE_FRAME", "no post-settle frame before timeout") from error
+                    raise
+                if not np.isfinite(frame.captured_monotonic):
+                    raise ArmError("STALE_FRAME", "invalid capture time")
+                if settled_at is None or frame.captured_monotonic > settled_at:
+                    return frame
+                skipped = True
+                if monotonic() >= deadline:
+                    raise ArmError("STALE_FRAME", "no post-settle frame before timeout")
+        finally:
+            lock.release()
+
+    def _capture_rgb(self, deadline, wall_before, monotonic_before, generation):
         if self.profile is None:
             raise ArmError("CAMERA_DISCONNECTED")
-        wall_before, monotonic_before = time(), monotonic()
-        generation = self._generation
         while True:
             try:
                 if self._independent:
@@ -403,23 +438,12 @@ class D435:
         return RGBFrame(rgb, *self.intrinsics, number, float(timestamp),
                         float(timestamp - wall_offset - .010))
 
-    def capture(self, timeout):
-        deadline = monotonic() + max(0., timeout)
-        self._acquire_until(self._rgbd_lock, deadline)
-        try:
-            return self._capture(timeout, deadline)
-        finally:
-            self._rgbd_lock.release()
-
-    def _capture(self, timeout, deadline):
+    def _capture(self, deadline, wall_before, monotonic_before, generation):
         rs = self.rs
         if self.profile is None:
             raise ArmError("CAMERA_DISCONNECTED")
         if self.rgb_only:
             raise ArmError("DEPTH_UNAVAILABLE", "camera started in RGB-only mode")
-        wall_before = time()
-        monotonic_before = monotonic()
-        generation = self._generation
         while True:
             try:
                 if self._independent:

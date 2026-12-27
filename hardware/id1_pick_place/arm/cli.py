@@ -16,6 +16,7 @@ import numpy as np
 
 from . import PLATFORM_COMMIT
 from .camera import D435
+from .network_camera import configured_d435
 from .config import load_config, offline_config
 from .geometry import ArmError, translated
 from .pick_place import PickPlace
@@ -99,7 +100,7 @@ def diagnose(config):
     if config.camera.serial:
         camera = None
         try:
-            camera = D435(config.camera.serial, width=config.camera.width,
+            camera = (configured_d435 if os.environ.get("MZI_D435_URL") else D435)(config.camera.serial, width=config.camera.width,
                           height=config.camera.height, fps=config.camera.fps)
             camera.start()
             frame = camera.capture(2)
@@ -228,11 +229,11 @@ def main(argv=None, *, direct=False, staged_view=False):
         elif kind == 'splitter_lower_review_pending':
             veto = event['lower_veto']
             location = '远端搬运点' if veto['segment'] == 'transfer' else '远端放料下降点'
-            print(f"ID05 {location} {veto['xyz_mm']} mm 静态查询被拒，连续逆解通过。"
+            print(f"ID{event['marker_id']:02d} {location} {veto['xyz_mm']} mm 静态查询被拒，连续逆解通过。"
                   "此夹法需要控制器整链复核。", flush=True)
         elif kind == 'lower_review_required':
             phase = '试提后持件' if event['carrying'] else '闭爪前空爪'
-            print(f"ID05 {phase}复核 {event['step_count']} 段，从实测位姿开始。"
+            print(f"ID{event['marker_id']:02d} {phase}复核 {event['step_count']} 段，从实测位姿开始。"
                   "整链通过后才能继续。", flush=True)
             result.setdefault('lower_reviews', []).append(dict(carrying=event['carrying'],
                               step_count=event['step_count'], passed=False))
@@ -242,14 +243,14 @@ def main(argv=None, *, direct=False, staged_view=False):
             result['lower_reviews'][-1]['passed'] = True
             if event.get('transfer_review'):
                 result['lower_reviews'][-1]['transfer_review'] = True
-                print("ID05 远端搬运复核通过，横移时将在已查验的短段终点停稳，按实测关节检查下一段。", flush=True)
-            print(f"ID05 控制器整链复核通过，共 {event['step_count']} 段。", flush=True)
+                print(f"ID{event['marker_id']:02d} 远端搬运复核通过，横移时将在已查验的短段终点停稳，按实测关节检查下一段。", flush=True)
+            print(f"ID{event['marker_id']:02d} 控制器整链复核通过，共 {event['step_count']} 段。", flush=True)
         elif kind == 'splitter_grasp_rejected':
-            print(f"分光器夹法未通过，搬运终点 TCP 偏航 {event['transfer_yaw_deg']:+.2f}°。"
+            print(f"ID{event['marker_id']:02d} 夹法未通过，搬运终点 TCP 偏航 {event['transfer_yaw_deg']:+.2f}°。"
                   f"{event['reason']}", flush=True)
         elif kind == 'splitter_grasp_selected':
             choice = '保留原夹法' if event['flipped'] == event['preferred'] else '改用对称夹法'
-            print(f"分光器{choice}，夹取 TCP 偏航 {event['pickup_yaw_deg']:+.2f}°，"
+            print(f"ID{event['marker_id']:02d} {choice}，夹取 TCP 偏航 {event['pickup_yaw_deg']:+.2f}°，"
                   f"搬运终点 TCP 偏航 {event['transfer_yaw_deg']:+.2f}°。"
                   "空爪转向后将按实测关节复核整条路径。", flush=True)
         elif kind == 'transfer_route_selected' and event['screened']:
@@ -366,7 +367,9 @@ def main(argv=None, *, direct=False, staged_view=False):
                                     "align-test", "pregrasp-test", "approach-test", "pick-test", "place-test", "pick-place"}:
                     if not cfg.robot_ip:
                         raise ArmError("ROBOT_IP_REQUIRED")
-                    stack.enter_context(controller_lock(cfg.robot_ip))
+                    from .joint_trace import session_lock, CURRENT
+                    stack.enter_context(session_lock(cfg.robot_ip) if CURRENT.get() is not None
+                                        else controller_lock(cfg.robot_ip))
                     arm = XArm.connect(
                         cfg,
                         authorize=lambda: require_authorization(cfg.safety.arm_motion_enabled, args.authorize_arm, canceled=canceled),
@@ -383,7 +386,7 @@ def main(argv=None, *, direct=False, staged_view=False):
                 camera = None
                 if args.command in {"camera-test", "vision-test", "candidate-vision-test", "align-test", "pregrasp-test", "approach-test",
                                     "pick-test", "place-test", "pick-place"}:
-                    camera = D435(cfg.camera.serial, width=cfg.camera.width, height=cfg.camera.height, fps=cfg.camera.fps)
+                    camera = (configured_d435 if os.environ.get("MZI_D435_URL") else D435)(cfg.camera.serial, width=cfg.camera.width, height=cfg.camera.height, fps=cfg.camera.fps)
                     camera.start()
                     stack.callback(camera.stop)
                     if args.command == "pick-place":

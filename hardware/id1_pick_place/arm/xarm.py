@@ -12,7 +12,8 @@ from typing import NamedTuple
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .geometry import ArmError, checked_transform, rotation_error, supervised_cartesian_timeout, transform
+from .geometry import ArmError, OBSERVATION_TCP_Z_M, checked_transform, rotation_error, supervised_cartesian_timeout, transform
+from .model_gap import require_model_agreement
 from .safety import check_pose, validate_path
 from .strokes import path_radii, straight_stroke
 from .transfer import JOINT_SPAN_DEG, transfer_stop
@@ -110,13 +111,19 @@ class XArm:
         self.report = None
         self.monitor = None
         self.emit = None
+        # Local diagnostics only. A controller warning can be reported late,
+        # so retain the last query and external writes between status reads.
+        self._query_sample = None
+        self._last_query = None
+        self._write_attempts = 0
+        self._last_write = None
         self.last_gripper_position = None
         self.last_gripper_error = None
         self.last_gripper_observed_at = None
         self.gripper_version = None
 
     @classmethod
-    def connect(cls, config, authorize=None, *, gripper_authorize=None):
+    def connect(cls, config, authorize=None, *, gripper_authorize=None, feedback=None):
         from xarm.wrapper import XArmAPI
 
         sdk = XArmAPI(config.robot_ip, is_radian=True, do_not_open=True, check_tcp_limit=True,
@@ -129,6 +136,9 @@ class XArm:
         def update_report(data):
             device.report = dict(data)
             device.report_time = monotonic()
+            if feedback is not None:
+                # Cached rich-report speeds in rad/s. Never poll in the callback.
+                feedback(dict(data, joint_speed_rad_s=getattr(sdk,'realtime_joint_speeds',None)))
             report_ready.set()
 
         try:
@@ -149,6 +159,16 @@ class XArm:
     def _call(self, method, *args, **kwargs):
         if not self.sdk.connected:
             raise ArmError("ROBOT_DISCONNECTED")
+        if method in ("is_tcp_limit", "get_inverse_kinematics", "is_joint_limit", "get_forward_kinematics"):
+            query = dict(method=method)
+            if self._query_sample is not None:
+                query.update(self._query_sample)
+            if method in ("is_tcp_limit", "get_inverse_kinematics"):
+                query["xyz_mm"] = args[0][:3]
+            phase = getattr(self.monitor, "phase", None)
+            if isinstance(phase, str):
+                query["phase"] = phase
+            self._last_query = query
         try:
             result = getattr(self.sdk, method)(*args, **kwargs)
         except Exception as error:
@@ -176,6 +196,13 @@ class XArm:
 
     def _write(self, method, *args, gripper=False, **kwargs):
         self._permission(gripper=gripper)
+        if getattr(self.config.motion,'mzi_unified',False):
+            from .joint_trace import CURRENT
+            recording = CURRENT.get()
+            if recording is None:
+                raise ArmError('JOINT_FEEDBACK_UNAVAILABLE')
+            recording.guard()
+            recording.push('sdk_write',method=method)
         self._event("command", method=method, arguments=args, options=kwargs)
         self._permission(gripper=gripper)
         if self.direct_planning:
@@ -186,7 +213,11 @@ class XArm:
                 self._gripper_command_pending = True
         else:
             self.activated = True
+        # Check-only set_position calls bypass _write and are not motion.
+        self._write_attempts += 1
+        write = self._last_write = dict(method=method, acknowledged=False)
         result = self._call(method, *args, **kwargs)
+        write["acknowledged"] = True
         if method == "set_gripper_g2_position":
             self._gripper_command_pending = False
         self._event("acknowledged", method=method, vendor_code=0)
@@ -199,11 +230,22 @@ class XArm:
             raise ArmError("ROBOT_REPORT_STALE")
         state = self._call("get_state")
         faults = self._call("get_err_warn_code")
+        query, self._last_query = self._last_query, None
+        writes, self._write_attempts = self._write_attempts, 0
+        last_write, self._last_write = self._last_write, None
         if (state not in (0, 1, 2) or faults not in ([0, 0], (0, 0))
                 or self.sdk.axis != 7 or self.sdk.is_simulation_robot is not False
                 or (ready and self.sdk.mode != 0)):
             error = ArmError("ROBOT_STATE_UNSAFE", f"state={state}, faults={faults}")
             error.controller_faults = faults
+            if faults in ([0, 14], (0, 14)):
+                if query and "xyz_mm" in query:
+                    query["xyz_mm"] = [round(float(v), 3) for v in query["xyz_mm"]]
+                error.controller_warning_context = dict(last_query=query, write_attempts=writes,
+                                                        last_write=last_write)
+                error.args = (f"{error}。W14 用户指令和参数无解。自上次状态读取以来，"
+                              f"最近运动学查询={query}，外部写请求={writes}，最后写请求={last_write}。"
+                              "最近查询不能证明是警告来源。保持停止，现场核对。",)
             raise error
         return state
 
@@ -313,7 +355,8 @@ class XArm:
         """Recover xArm7 multi-turn counts only for principal-value SDK replies.
 
         Never wrap joint feedback, joint commands or the measured reference.
-        The returned values seed IK/FK checks only. Live moves are Cartesian.
+        The returned values seed IK/FK checks only. They are never sent as
+        commands, including in the separate USB joint-waypoint trial.
         """
         solution = raw.copy()
         for axis in (0, 2, 4, 6):
@@ -343,6 +386,12 @@ class XArm:
         if q.shape != (7,) or not np.isfinite(q).all():
             raise ArmError("INVALID_KINEMATICS")
         self._joint_limits(q)
+        floor = self.config.motion.ik_j2_floor_deg
+        if floor is not None and q[1] < np.deg2rad(floor):
+            # The rejected sample never becomes a commanded joint target.
+            # The existing route search can change grip, viewing pose or order.
+            self._event('ik_j2_margin', j2_deg=float(np.rad2deg(q[1])), floor_deg=floor)
+            raise ArmError('JOINT_LIMIT', f'J2 规划余量不足 {np.rad2deg(q[1]):.3f}° < {floor:g}°')
         return q
 
     def _verify_ik_pose(self, joints, sample):
@@ -351,6 +400,7 @@ class XArm:
         if (np.linalg.norm(fk[:3, 3] - sample[:3, 3]) > motion.position_tolerance_m
                 or rotation_error(fk, sample) > motion.rotation_tolerance_rad):
             raise ArmError("IK_FK_MISMATCH")
+        return fk
 
     def _redundant_seeds(self, prior, current):
         """Reference angles only. Never command a predictor or an FK probe."""
@@ -435,7 +485,11 @@ class XArm:
                 self._event('ik_reference_retry', segment=label, sample=count, method=method,
                             seed_rad=seed.tolist())
                 continue
-            self._verify_ik_pose(q, sample)
+            feedback_tcp = self._verify_ik_pose(q, sample)
+            if getattr(self.config.motion, 'mzi_unified', False):
+                # Check the actual seeded SDK branch, not just the aligned simulation.
+                # This runs in the batch, refined empty pick and live sampled chain.
+                require_model_agreement(self._shared_predictor, q, feedback_tcp, f'{label} sample {count}')
             if method != 'previous':
                 self._event('ik_redundant_solution', segment=label, sample=count, method=method,
                             peak_step_rad=jump, solution_rad=q.tolist())
@@ -469,12 +523,12 @@ class XArm:
     def remote_splitter(self, start, end):
         """Eligibility for full path screening, never an authorization to move."""
         return bool(self.direct_planning and self.supervised and self.continuous_paths
-                    and self.config.vision.marker_id == 5 and self.config.grasp.symmetric_180
+                    and self.config.remote_review_part and self.config.grasp.symmetric_180
                     and self.config.placement.offset_m == 0. and not self.diagnose_remote_tcp
                     and np.linalg.norm(end[:2, 3] - start[:2, 3]) > REMOTE_TRANSFER_M)
 
     def _remote_lower(self, start, steps):
-        """Require a complete, level, short-leg ID05 transfer and a vertical drop."""
+        """Require a complete, level, short-leg transfer and a vertical drop."""
         if len(steps) < 5:
             return False
         labels = tuple(label for label, _ in groupby(s[0] for s in steps))
@@ -503,14 +557,32 @@ class XArm:
         return True
 
     def _continuous_chain(self, start, joints, steps, *, live, screen_transfer=None, tcp_prefix_count=1,
-                          lower_vetoes=None):
+                          lower_vetoes=None, verified_path=None):
         """Validate a sampled joint branch. A virtual result never authorizes a live move."""
+        try:
+            return self._sampled_chain(start, joints, steps, live=live, screen_transfer=screen_transfer,
+                                       tcp_prefix_count=tcp_prefix_count, lower_vetoes=lower_vetoes,
+                                       verified_path=verified_path)
+        finally:
+            # A later standalone FK/joint query must not inherit the previous sample.
+            self._query_sample = None
+
+    def _sampled_chain(self, start, joints, steps, *, live, screen_transfer, tcp_prefix_count, lower_vetoes,
+                       verified_path=None):
         if tuple(getattr(self.sdk, "version_number", ())) < (2, 7, 103):
             raise ArmError("SEEDED_IK_UNSUPPORTED")
         self._check_chain_cancel()
         self._joint_limits(joints)
         self.check_workspace(start)
         segments = []
+        predictor = None
+        if getattr(self.config.motion, 'mzi_unified', False):
+            from .sim_joint import SimJointPlanner, SimPlanError
+            from .photo_pose import PHOTO_Q
+            predictor = getattr(self, '_shared_predictor', None)
+            if predictor is None:
+                self._shared_predictor = predictor = SimJointPlanner()
+            require_model_agreement(predictor, joints, start, 'chain start')
         # None leaves unrelated workflows unchanged. False starts with the
         # ordinary route and defers extra TCP queries unless IK spans a large
         # joint range. Keep the exact samples, including any IK refinements.
@@ -521,8 +593,7 @@ class XArm:
         screen_view = (self.continuous_paths and not self.diagnose_remote_tcp
                        and self.config.motion.adaptive_observation)
         # Check the whole carry and drop before descending at the pickup.
-        screen_splitter = (screen_transfer is True and self.config.vision.marker_id in (4, 5)
-                           and self.config.grasp.symmetric_180)
+        screen_splitter = screen_transfer is True and self.config.screen_symmetric_transfer
         review_lower = (not live and screen_splitter and lower_vetoes is not None and not lower_vetoes
                         and self._remote_lower(start, steps))
         review_origin = start
@@ -558,6 +629,8 @@ class XArm:
                 count += 1
                 self._check_chain_cancel()
                 target = sdk_pose(sample)
+                self._query_sample = dict(segment=label, step_index=index, sample=count, live=live,
+                                          xyz_mm=target[:3])
                 if check_tcp:
                     try:
                         self._check_sample_tcp(sample, goal, index, count, label, live=live)
@@ -565,6 +638,14 @@ class XArm:
                         if (not live and self.direct_planning and not self.carrying
                                 and label == 'observation_move' and error.code == 'TCP_LIMIT'):
                             error.view_diagnosis = self._diagnose_view_veto(sample, joints, index, count)
+                            error.view_veto_xy = sample[:2, 3].copy()
+                        elif (not live and not self.direct_planning and not self.carrying
+                              and label.startswith('ID ') and label.endswith(' observation')
+                              and error.code == 'TCP_LIMIT'):
+                            # A read-only planner may diagnose this exact sample with its
+                            # predecessor. Never reuse a solution as a live authorization.
+                            error.view_sample = sample.copy()
+                            error.view_seed = joints.copy()
                             error.view_veto_xy = sample[:2, 3].copy()
                         # A virtual veto beyond the first short leg can only
                         # request arbitration. Live moves always raise here.
@@ -594,6 +675,18 @@ class XArm:
                             seed = joints.copy()
                             seed[6] += turn[2]
                             self._joint_limits(seed)
+                    elif predictor is not None:
+                        # Re-register at the last verified SDK solution. Use
+                        # the shared posture as a seed only, still require
+                        # independent controller IK, FK and continuity checks.
+                        local = predictor.fk(joints) @ np.linalg.solve(previous, sample)
+                        ds = max(np.linalg.norm(previous[:3,3]-sample[:3,3]),
+                                 .2*rotation_error(previous, sample))
+                        try:
+                            seed = predictor._solve(joints, local, ds, count, home=PHOTO_Q)
+                        except SimPlanError as exc:
+                            raise ArmError('IK_BRANCH_CHANGE', str(exc)) from exc
+                        self._joint_limits(seed)
                     original = retry[1] if retry is not None else None
                     q, jump, wrapped = self._ik_sample(target, sample, seed, joints, original,
                                                        label, count, adaptive=adaptive)
@@ -602,6 +695,14 @@ class XArm:
                         retry = None
                 except ArmError as error:
                     ik_rejected = _ik_no_solution(error)
+                    if ik_rejected or error.code in {"JOINT_LIMIT", "IK_BRANCH_CHANGE"}:
+                        # Keep the exact rejected virtual sample. A physical J7 turn
+                        # is not interchangeable with a redundant Cartesian solve.
+                        self._event("ik_sample_rejected", segment=label, sample=count,
+                                    reason="NO_SOLUTION" if ik_rejected else error.code,
+                                    tcp_m=sample.tolist(), seed_rad=seed.tolist(),
+                                    previous_rad=joints.tolist(), wrist_turn=bool(wrist_turn),
+                                    live=bool(live))
                     if ((ik_rejected or error.code == 'IK_BRANCH_CHANGE')
                             and not self.diagnose_remote_tcp and retry is None and refinements < budget):
                         # No recursive subdivision. An independently failing
@@ -633,6 +734,8 @@ class XArm:
                     failure = ArmError("CONTROLLER_PREVIEW_REJECTED", f"{label}, sample {count}: {error}")
                     failure.step_index = index
                     raise failure from error
+                if verified_path is not None:
+                    verified_path.append((q.copy(), sample.copy()))
                 peak = max(peak, jump)
                 if tracking:
                     low, high = np.minimum(low, q), np.maximum(high, q)
@@ -649,6 +752,9 @@ class XArm:
                 if deferred and span >= JOINT_SPAN_DEG:
                     for args in deferred:
                         self._check_chain_cancel()
+                        sample, _, step, number, stage = args
+                        self._query_sample = dict(segment=stage, step_index=step, sample=number,
+                                                  live=False, xyz_mm=sample[:3, 3] * 1000.)
                         self._check_sample_tcp(*args)
                     for row in segments:
                         if row['stage'] == 'transfer':
@@ -803,16 +909,38 @@ class XArm:
     def check_direct_rates(steps, motion):
         for stage, _, speed, acceleration in steps:
             limit = motion.speed_m_s
+            if getattr(motion, 'high_transit', False) and stage not in (
+                    'observation', 'observation_move', 'pregrasp_transfer', 'pregrasp_rotation', 'transfer', 'park'):
+                limit = min(limit, .040)
+            if getattr(motion, 'mzi_speed_adaptive', False):
+                from .sim_batch import ADAPTIVE_VERTICAL
+                if stage in ADAPTIVE_VERTICAL:
+                    limit = min(.200 if motion.mzi_speed_300 else .100, motion.speed_m_s)
+                    if acceleration > .030:
+                        raise ArmError('ACCELERATION_LIMIT', stage)
+                elif stage in ('grasp_approach', 'trial_lift', 'release_height'):
+                    approach, contact = (.040, .020) if motion.mzi_speed_300 else (.010, .005)
+                    limit = min(limit, approach if stage == 'grasp_approach' else contact)
+            if motion.mzi_fast_empty and stage in ('observation', 'observation_move', 'pregrasp_transfer', 'park'):
+                limit = min(.050, 1.25 * limit)
             if stage in ('grasp_approach', 'trial_lift', 'release_height'):
                 limit = min(limit, motion.approach_speed_m_s)
             if not 0. < speed <= limit:
                 raise ArmError('SPEED_LIMIT', stage)
+            if getattr(motion, 'mzi_speed_200', False) and speed > .040:
+                if stage == 'transfer' and acceleration > .060:
+                    raise ArmError('ACCELERATION_LIMIT', stage)
+                if stage != 'pregrasp_rotation' and acceleration > .150:
+                    raise ArmError('ACCELERATION_LIMIT', stage)
+            if (getattr(motion, 'mzi_speed_100', False) and speed > .040
+                    and stage != 'pregrasp_rotation' and acceleration > .030):
+                raise ArmError('ACCELERATION_LIMIT', stage)
             if not 0. < acceleration <= motion.acceleration_m_s2:
                 raise ArmError('ACCELERATION_LIMIT', stage)
 
     def plan_direct_chain(self, steps, *, coarse_pickup_xy=None, screen_transfer=None, forecast_lower_veto=False,
                           transfer_review=False, held_mm=None, repeat_lift_review=False):
-        """Plan from measured joints. A disputed ID05 drop needs a complete firmware check."""
+        """Plan from measured joints. A disputed remote path needs a complete firmware check."""
         if not self.direct_planning:
             raise ArmError('DIRECT_MODE_REQUIRED')
         labels = tuple(name for name, _ in groupby(step[0] for step in steps))
@@ -854,7 +982,7 @@ class XArm:
         transfer_review = transfer_review or _transfer_veto(rows)
         if vetoes or forecast_lower_veto or transfer_review or repeat_lift_review:
             self._check_start(start, joints)
-            self._event('lower_review_required', carrying=self.carrying,
+            self._event('lower_review_required', marker_id=self.config.vision.marker_id, carrying=self.carrying,
                         transfer_review=transfer_review, repeat_lift_review=repeat_lift_review,
                         forecast_veto=forecast_lower_veto, first_veto=vetoes[0] if vetoes else None,
                         step_count=len(steps))
@@ -883,7 +1011,8 @@ class XArm:
                     or row.get('lower_review_passed') is not True
                     for i, row in enumerate(rows))):
                 raise ArmError('CONTROLLER_PREVIEW_INCOMPLETE')
-            self._event('lower_review_passed', carrying=self.carrying, step_count=len(steps),
+            self._event('lower_review_passed', marker_id=self.config.vision.marker_id,
+                        carrying=self.carrying, step_count=len(steps),
                         transfer_review=transfer_review)
             return rows
         rows = rows[:len(steps)]
@@ -1212,20 +1341,43 @@ class XArm:
         if self.state(ready=ready) not in (0, 2) or self._call("get_cmdnum") != 0:
             raise ArmError("ROBOT_NOT_IDLE")
 
+    def _require_fast_empty(self):
+        if not (self.config.motion.mzi_fast_empty and self.supervised and self.direct_planning
+                and self.continuous_paths and callable(self.chain_canceled) and self.gripper_initialized
+                and not self.carrying and not self._gripper_command_pending and not self._at_contact):
+            raise ArmError('INVALID_EMPTY_TRAVEL')
+        self._check_chain_cancel()
+        status = self.gripper_status()
+        grip = self.config.gripper
+        if (status['fault'] or status['state'] != 'stopped'
+                or not abs(status['position_mm'] - grip.open_mm) <= grip.tolerance_mm):
+            raise ArmError('GRIPPER_NOT_RELEASED')
+
     def move_pose(self, pose, speed, deadline=None, monitor=None, *, contact=False, contact_first=False,
-                  acceleration=None, via=(), expected_start=None):
+                  acceleration=None, via=(), expected_start=None, empty_stage=None):
         self.last_cartesian_prediction = None
         prediction = None
+        verified = {}
         self._ready()
         if self._at_contact != bool(contact_first):
             raise ArmError("CONTACT_PATH_INVALID", "retreat requires the previous authorized contact approach")
         motion = self.config.motion
-        if not 0 < speed <= motion.speed_m_s:
+        if not 0 < speed <= (.050 if empty_stage is not None else motion.speed_m_s):
             raise ArmError("SPEED_LIMIT")
         acceleration = motion.acceleration_m_s2 if acceleration is None else acceleration
         if not 0 < acceleration <= motion.acceleration_m_s2:
             raise ArmError("ACCELERATION_LIMIT")
         current = self.read_tcp_pose()
+        if empty_stage is not None:
+            if (empty_stage not in ('observation_move', 'pregrasp_transfer', 'park')
+                    or contact or contact_first or monitor is None or acceleration > .030):
+                raise ArmError('INVALID_EMPTY_TRAVEL')
+            self._require_fast_empty()
+            before = current
+            for point in (*via, pose):
+                if not speed <= motion.empty_leg_speed(empty_stage, before, point):
+                    raise ArmError('SPEED_LIMIT', empty_stage)
+                before = point
         start_joints = self.read_joint_angles()
         self._joint_limits(start_joints)
         if expected_start is not None and (
@@ -1254,7 +1406,10 @@ class XArm:
                               carrying=self.carrying)
             legs = [("live", p, speed, acceleration) for p in (*via, pose)]
             try:
-                prediction = self._continuous_chain(current, start_joints, legs, live=True)
+                from .joint_trace import CURRENT
+                if getattr(CURRENT.get(), 'native', False) is True:
+                    verified['verified_path'] = [(start_joints.copy(), current.copy())]
+                prediction = self._continuous_chain(current, start_joints, legs, live=True, **verified)
             except ArmError as error:
                 # Only a sampled geometry veto in this read-only block can
                 # produce this marker. A start veto, a failed write, or a
@@ -1306,7 +1461,16 @@ class XArm:
         # before issuing the first motion command for this loaded leg.
         if self.supervised and self.carrying and monitor is not None:
             monitor()
+        if empty_stage is not None:
+            # Check the measured opening again after the live IK sweep.
+            self._require_fast_empty()
         self._before_motion(deadline)
+        if getattr(motion, 'mzi_sim_control', False):
+            if contact or contact_first or empty_stage is not None:
+                raise ArmError('INVALID_SIM_DISPATCH')
+            from .sim_dispatch import dispatch
+            return dispatch(self, current, start_joints, pose, speed, acceleration,
+                            monitor=monitor, path_monitor=path_monitor, deadline=deadline, **verified)
         # One stationary start and one final wait. Do not enter a new stage
         # or queue through any corner. The CLI stops the arm on partial failure.
         for i, point in enumerate((*via, pose)):
@@ -1341,6 +1505,8 @@ class XArm:
                                        return_is_radian=True), dtype=float)
         if target.shape != (6,) or not np.isfinite(target).all():
             raise ArmError("INVALID_KINEMATICS")
+        if self._last_query and self._last_query["method"] == "get_forward_kinematics":
+            self._last_query.setdefault("xyz_mm", target[:3].copy())
         return transform(Rotation.from_euler("xyz", target[3:]).as_matrix(), target[:3] / 1000.)
 
     def _check_j7_tcp(self, actual, pose, orientation=None):
@@ -1412,26 +1578,31 @@ class XArm:
             raise ArmError('NO_SAFE_J7_ROTATION', 'see j7_candidate_rejected for candidate and limit details')
         return WristPlan(actual, timestamp, joints, goal, pose)
 
-    def rotate_j7(self, poses, emit, monitor, *, manual=False, confirm=None):
+    def rotate_j7(self, poses, emit, monitor, *, manual=False, confirm=None, empty_pregrasp=False):
         """Rotate solely about J7 using measured joints and controller FK."""
         actual, timestamp, joints, goal, pose = self.plan_j7(poses, emit, monitor, manual=manual)
         angle = goal[6]
         motion = self.config.motion
+        speed = motion.max_joint_speed_rad_s
+        if empty_pregrasp:
+            if manual or not abs(actual[2, 3] - OBSERVATION_TCP_Z_M) <= min(.001, motion.position_tolerance_m):
+                raise ArmError('INVALID_EMPTY_TRAVEL')
+            speed = motion.empty_j7_rad_s
         emit({'event': 'j7_selected', 'current_j7_deg': float(np.rad2deg(joints[6])),
               'target_j7_deg': float(np.rad2deg(angle)), 'delta_j7_deg': float(np.rad2deg(angle - joints[6])),
-              'speed_rad_s': motion.max_joint_speed_rad_s})
+              'speed_rad_s': speed})
         if abs(angle - joints[6]) < 1e-8:
             self._check_j7_tcp(actual, actual, pose)
             return (actual, timestamp), pose
         if confirm is not None and confirm(actual, pose) is not True:
             raise ArmError('MOTION_UNAUTHORIZED', 'J7 path clearance not confirmed')
         monitor()
+        if empty_pregrasp:
+            self._require_fast_empty()
         self._before_motion(None)
         latest = self.read_joint_angles()
         if not np.allclose(latest, joints, atol=.001, rtol=0):
             raise ArmError('START_POSE_CHANGED', 'joints moved after J7 planning')
-        self._write('set_servo_angle', servo_id=7, angle=float(angle), is_radian=True, wait=False,
-                    speed=motion.max_joint_speed_rad_s, mvacc=motion.joint_acceleration_rad_s2)
         def watch():
             monitor()
             feedback = self.read_joint_angles()
@@ -1439,10 +1610,20 @@ class XArm:
                     or not min(joints[6], angle) - motion.joint_tolerance_rad <= feedback[6]
                     <= max(joints[6], angle) + motion.joint_tolerance_rad):
                 raise ArmError('UNEXPECTED_PATH_DEVIATION', 'joint feedback departed from J7 path')
+        if getattr(motion, 'mzi_sim_control', False):
+            if manual or empty_pregrasp:
+                raise ArmError('INVALID_SIM_DISPATCH')
+            from .sim_dispatch import dispatch
+            settled = dispatch(self, actual, joints, pose, motion.speed_m_s, motion.acceleration_m_s2,
+                               monitor=watch, path_monitor=lambda p: self._check_j7_tcp(actual, p),
+                               wrist_goal=goal)
+            self._check_j7_tcp(actual, settled[0], pose)
+            return settled, pose
+        self._write('set_servo_angle', servo_id=7, angle=float(angle), is_radian=True, wait=False,
+                    speed=speed, mvacc=motion.joint_acceleration_rad_s2)
         settled = self._wait_until_stationary(joints=goal, monitor=watch,
                                              path_monitor=lambda p: self._check_j7_tcp(actual, p),
-                                             timeout=max(motion.timeout_s, 2 * abs(angle - joints[6]) /
-                                                         motion.max_joint_speed_rad_s + 10),
+                                             timeout=max(motion.timeout_s, 2 * abs(angle - joints[6]) / speed + 10),
                                              validate_motion=True, manual=manual)
         self._check_j7_tcp(actual, settled[0], pose)
         return settled, pose

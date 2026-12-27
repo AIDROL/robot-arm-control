@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scipy.spatial.transform import Rotation
 import yaml
 
-from .geometry import ArmError, checked_transform
+from .geometry import ArmError, OBSERVATION_TCP_Z_M, checked_transform
 
 Vec3 = tuple[float, float, float]
 Vec6 = tuple[float, float, float, float, float, float]
@@ -291,13 +291,37 @@ class PregraspProfile(Settings):
     transfer_acceleration_mm_s2: float = Field(gt=0, le=150)
 
 
+class Mzi300Profile(PregraspProfile):
+    # Keep the original PregraspProfile limits for all other tasks.
+    approach_mm_s: Literal[40.]
+    trial_mm_s: Literal[20.]
+    lift_mm_s: Literal[200.]
+    grasp_clearance_mm_s: Literal[200.]
+    transfer_mm_s: Literal[300.]
+
+
 class PregraspProfiles(Settings):
-    conservative: PregraspProfile = PregraspProfile(coarse_mm_s=5, fine_mm_s=5, transfer_mm_s=5, alignment_acceleration_mm_s2=20, transfer_acceleration_mm_s2=20)
+    conservative: PregraspProfile | Mzi300Profile = PregraspProfile(coarse_mm_s=5, fine_mm_s=5, transfer_mm_s=5, alignment_acceleration_mm_s2=20, transfer_acceleration_mm_s2=20)
     fast: PregraspProfile = PregraspProfile(observation_mm_s=25, coarse_mm_s=25, fine_mm_s=10, transfer_mm_s=25, approach_mm_s=10, trial_mm_s=10, lift_mm_s=25, alignment_acceleration_mm_s2=20, transfer_acceleration_mm_s2=20)
     candidate: PregraspProfile = PregraspProfile(observation_mm_s=80, coarse_mm_s=50, fine_mm_s=20, transfer_mm_s=80, approach_mm_s=30, trial_mm_s=30, lift_mm_s=80, approach_acceleration_mm_s2=100, lift_acceleration_mm_s2=150, alignment_acceleration_mm_s2=100, transfer_acceleration_mm_s2=150)
 
 
 class Motion(Settings):
+    # Only the USB MZI profile opts passive mounts into the ID05 firmware review.
+    mzi_remote_review: bool = Field(False, strict=True)
+    mzi_pickup_margin: bool = Field(False, strict=True)
+    mzi_fast_empty: bool = Field(False, strict=True)
+    mzi_sim_control: bool = Field(False, strict=True)
+    mzi_cruise: bool = Field(False, strict=True)
+    mzi_unified: bool = Field(False, strict=True)
+    mzi_speed_200: bool = Field(False, strict=True)
+    mzi_speed_300: bool = Field(False, strict=True)
+    mzi_speed_adaptive: bool = Field(False, strict=True)
+    mzi_speed_100: bool = Field(False, strict=True)
+    mzi_speed_160: bool = Field(False, strict=True)
+    native_fast_empty: bool = Field(False, strict=True)
+    # Optional conservative rejection of downward J2 branches during IK only.
+    ik_j2_floor_deg: float | None = Field(None, ge=-118, lt=0)
     approach_test_clearance_mm: float | None = Field(None, gt=0)
     workspace_min_mm: Vec3 | None = None
     workspace_max_mm: Vec3 | None = None
@@ -315,7 +339,7 @@ class Motion(Settings):
     transfer_tcp_z_mm: float | None = None
     combine_transfer_motion: bool = False
     pregrasp_clearance_mm: float | None = Field(None, gt=0)
-    clearance_transit_mm_s: float | None = Field(None, gt=0, le=150)
+    clearance_transit_mm_s: float | None = Field(None, gt=0, le=200)
     retreat_clearance_mm: float | None = Field(None, gt=0)
     motion_test_delta_mm: Vec3 | None = None
     tool_envelope_radius_mm: float | None = Field(None, gt=0)
@@ -327,8 +351,8 @@ class Motion(Settings):
     pregrasp_profile: Literal['conservative', 'fast', 'candidate'] = 'candidate'
     pregrasp_profiles: PregraspProfiles = PregraspProfiles()
     acceleration_mm_s2: float | None = Field(None, gt=0, le=500)
-    approach_speed_mm_s: float | None = Field(None, gt=0, le=35)
-    release_speed_mm_s: float | None = Field(None, gt=0, le=5)
+    approach_speed_mm_s: float | None = Field(None, gt=0, le=40)
+    release_speed_mm_s: float | None = Field(None, gt=0, le=20)
     max_joint_speed_rad_s: float = Field(.25, gt=0, le=pi)
     joint_acceleration_rad_s2: float = Field(.5, gt=0, le=1.)
     position_tolerance_m: float = Field(.001, gt=0)
@@ -342,6 +366,52 @@ class Motion(Settings):
 
     @model_validator(mode="after")
     def plausible_bounds(self):
+        if self.native_fast_empty and not (self.mzi_speed_160 and self.acceleration_mm_s2 is not None
+                and self.acceleration_mm_s2 >= 90. and self.joint_acceleration_rad_s2==.5
+                and self.pregrasp_profiles.conservative.transfer_acceleration_mm_s2==30.):
+            raise ValueError('空爪加速度档需要原生高位 160/45 和原有持件限值')
+        p = self.pregrasp_profiles.conservative
+        if self.mzi_speed_300:
+            if not (self.mzi_speed_adaptive and self.mzi_speed_200
+                    and isinstance(p, Mzi300Profile) and self.approach_speed_mm_s == 40.
+                    and self.release_speed_mm_s == 20. and self.clearance_transit_mm_s == 200.):
+                raise ValueError('300/100 要求完整的分段选速和近台速度配置')
+        elif (isinstance(p, Mzi300Profile) or (self.approach_speed_mm_s or 0.) > 35.
+              or (self.release_speed_mm_s or 0.) > 5. or (self.clearance_transit_mm_s or 0.) > 150.):
+            raise ValueError('仅独立 300/100 档允许提高升降、接近和落台上限')
+        if self.mzi_speed_adaptive and not self.mzi_speed_200:
+            raise ValueError('分段选速要求原生 200/80 六件档')
+        if self.mzi_speed_200 and self.acceleration_mm_s2 != 150.:
+            raise ValueError('200/80 需要现场基础加速度配置 150 mm/s²')
+        if self.mzi_speed_200 or self.mzi_speed_100:
+            vertical_limit = 200. if self.mzi_speed_300 else 100. if self.mzi_speed_adaptive else 20.
+            approach = 40. if self.mzi_speed_300 else 10.
+            if self.mzi_speed_adaptive and not (
+                    self.pregrasp_clearance_mm == 40. and self.approach_speed_mm_s is not None
+                    and self.approach_speed_mm_s >= approach and p.approach_mm_s == approach
+                    and p.approach_acceleration_mm_s2 == 20. and p.lift_acceleration_mm_s2 == 30.
+                    and p.grasp_entry_mm_s is None and p.lift_entry_mm_s is None):
+                raise ValueError(f'分段选速要求末段 40 mm、接近 {approach:g}/20 和升降加速度 30 mm/s²')
+            if not (not (self.mzi_speed_200 and self.mzi_speed_100)
+                    and not self.mzi_speed_160 and not self.native_fast_empty
+                    and self.joint_acceleration_rad_s2 == .5 and p.transfer_acceleration_mm_s2 == (60. if self.mzi_speed_200 else 30.)
+                    and p.observation_mm_s == p.retreat_mm_s == 40.
+                    and self.clearance_transit_mm_s == p.lift_mm_s == p.grasp_clearance_mm_s == vertical_limit
+                    and self.release_speed_mm_s is not None
+                    and max(self.release_speed_mm_s, p.trial_mm_s) <= (20. if self.mzi_speed_300 else 5.)
+                    and (self.mzi_speed_adaptive or p.approach_mm_s <= 5.)):
+                raise ValueError('100/50、200/80、300/100 要求匹配各档近台速度和加速度，禁止叠加提速')
+        tcp, joint = ((300., 100.) if self.mzi_speed_300 else
+                      (200., 80.) if self.mzi_speed_200 else
+                      (100., 50.) if self.mzi_speed_100 else (160., 45.))
+        if self.high_transit and not (
+                self.mzi_unified and self.mzi_sim_control and self.mzi_cruise and self.mzi_pickup_margin
+                and not self.mzi_fast_empty and self.transfer_tcp_z_mm == 400.
+                and self.combine_transfer_motion and self.combine_observation_motion
+                and self.speed_mm_s == tcp and self.max_joint_speed_rad_s == radians(joint)
+                and self.pregrasp_profile == 'conservative'
+                and self.pregrasp_profiles.conservative.transfer_mm_s == tcp):
+            raise ValueError(f'{tcp:g}/{joint:g} 仅适用于统一档 Z400 高位搬运')
         if self.clearance_transit_mm_s is not None and (
             self.speed_mm_s is None or self.clearance_transit_mm_s > self.speed_mm_s
             or self.pregrasp_clearance_mm is None
@@ -393,6 +463,87 @@ class Motion(Settings):
     approach_speed_m_s = property(lambda self: meters(self.approach_speed_mm_s))
     release_speed_m_s = property(lambda self: meters(self.release_speed_mm_s))
 
+    @property
+    def high_transit(self):
+        return self.mzi_speed_100 or self.mzi_speed_160 or self.mzi_speed_200
+
+    def high_speed_profile(self, *, native=False, speed_100=False, speed_200=False, speed_adaptive=False, speed_300=False):
+        """Apply the explicit Z400 session setting to a standard six-part job."""
+        if speed_300 and (not native or speed_100 or speed_200 or speed_adaptive):
+            raise ValueError('300/100 仅支持独立的原生高位档')
+        if speed_adaptive and speed_200:
+            raise ValueError('分段选速和固定 200/80 不能叠加')
+        # Keep the high-plane gates shared. Only the measured vertical
+        # planner may turn the three additional ceilings into motion rates.
+        speed_adaptive = speed_adaptive or speed_300
+        speed_200 = speed_200 or speed_adaptive
+        if speed_200 and (not native or speed_100 or self.acceleration_mm_s2 != 150.):
+            raise ValueError('200/80 仅支持独立的原生高位档，需现场 150 mm/s² 基础配置')
+        if speed_100 and not native:
+            raise ValueError('100/50 仅供方案 A 原生执行器使用')
+        tcp, joint = ((300., 100.) if speed_300 else (200., 80.) if speed_200 else
+                      (100., 50.) if speed_100 else (160., 45.))
+        profile = self.pregrasp_profiles.conservative
+        if not (self.speed_mm_s == profile.transfer_mm_s == profile.observation_mm_s == 40.
+                and self.max_joint_speed_rad_s == radians(10.)
+                and self.joint_acceleration_rad_s2 == .5 and profile.transfer_acceleration_mm_s2 == 30.
+                and self.clearance_transit_mm_s == profile.lift_mm_s == profile.grasp_clearance_mm_s == 20.
+                and self.release_speed_mm_s is not None
+                and max(self.release_speed_mm_s, profile.approach_mm_s, profile.trial_mm_s) <= 5.):
+            raise ValueError(f'{tcp:g}/{joint:g} 与原始任务速度或加速度配置不匹配')
+        data = self.model_dump()
+        data.update(mzi_speed_100=speed_100, mzi_speed_200=speed_200, mzi_speed_160=not (speed_100 or speed_200),
+                    native_fast_empty=native and not (speed_100 or speed_200), speed_mm_s=tcp,
+                    max_joint_speed_rad_s=radians(joint))
+        data['pregrasp_profiles']['conservative']['transfer_mm_s'] = tcp
+        if speed_200:
+            data['pregrasp_profiles']['conservative']['transfer_acceleration_mm_s2'] = 60.
+        if speed_300:
+            data.update(mzi_speed_300=True, mzi_speed_adaptive=True, clearance_transit_mm_s=200.,
+                        approach_speed_mm_s=40., release_speed_mm_s=20.)
+            data['pregrasp_profiles']['conservative'].update(
+                grasp_clearance_mm_s=200., lift_mm_s=200., approach_mm_s=40., trial_mm_s=20.)
+        elif speed_adaptive:
+            data.update(mzi_speed_adaptive=True, clearance_transit_mm_s=100.)
+            data['pregrasp_profiles']['conservative'].update(
+                grasp_clearance_mm_s=100., lift_mm_s=100., approach_mm_s=10.)
+        return Motion.model_validate(data)
+
+    def at_transit_height(self, start, goal):
+        tol = min(.001, self.position_tolerance_m)
+        return all(abs(p[2,3] - OBSERVATION_TCP_Z_M) <= tol for p in (start, goal))
+
+    def empty_acceleration(self, speed):
+        # empty_leg_speed grants the full rate only to Z400 XY moves.
+        return .150 if self.mzi_speed_300 and speed == self.speed_m_s else .030
+
+    def empty_leg_speed(self, stage, start, goal):
+        """Only the high transit plane and vertical ascent after normal retreat."""
+        profile = getattr(self.pregrasp_profiles, self.pregrasp_profile)
+        if self.high_transit:
+            if (stage in ('observation', 'observation_move', 'park', 'pregrasp_transfer')
+                    and self.at_transit_height(start, goal)
+                    and np.linalg.norm(goal[:2,3] - start[:2,3]) > .001):
+                return profile.transfer_mm_s / 1000.
+            return profile.observation_mm_s / 1000.
+        base_m_s = (profile.transfer_mm_s if stage == 'pregrasp_transfer' else profile.observation_mm_s) / 1000.
+        if not self.mzi_fast_empty or stage not in ('observation', 'observation_move', 'park', 'pregrasp_transfer'):
+            return base_m_s
+        tol = min(.001, self.position_tolerance_m)
+        z0, z1 = start[2, 3], goal[2, 3]
+        xy = np.linalg.norm(goal[:2, 3] - start[:2, 3])
+        high = (xy > tol and abs(z0 - OBSERVATION_TCP_Z_M) <= tol
+                and abs(z1 - OBSERVATION_TCP_Z_M) <= tol)
+        rising = (stage != 'pregrasp_transfer' and .240 <= z0 and z1 - z0 > tol
+                  and z1 <= OBSERVATION_TCP_Z_M + tol and xy <= tol)
+        base_m_s = min(base_m_s, self.speed_m_s)
+        return min(.050, 1.25 * base_m_s) if high or rising else base_m_s
+
+    @property
+    def empty_j7_rad_s(self):
+        rate = self.max_joint_speed_rad_s
+        return min(radians(14.), 1.4 * rate) if self.mzi_fast_empty else rate
+
 
 class Safety(Settings):
     arm_motion_enabled: bool = False
@@ -418,6 +569,15 @@ class Hardware(Settings):
 class Config(Hardware):
     task: Task
     calibration: Calibration
+
+    @property
+    def remote_review_part(self):
+        marker = self.vision.marker_id
+        return marker == 5 or (self.motion.mzi_remote_review and marker in (4, 21, 22))
+
+    @property
+    def screen_symmetric_transfer(self):
+        return self.grasp.symmetric_180 and (self.vision.marker_id == 4 or self.remote_review_part)
 
     robot_ip = property(lambda self: None if self.robot.ip is None else str(self.robot.ip))
     tool_load_kg = property(lambda self: self.robot.unloaded.mass_kg if self.robot.unloaded.mass_kg is not None else self.robot.tool_load_kg)

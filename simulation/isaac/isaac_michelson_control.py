@@ -1,6 +1,7 @@
 """Image-targeted Cartesian control; all motion/contacts are native PhysX."""
 import json
 
+from hardware.id1_pick_place.arm.shared_servo import command_step
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -206,18 +207,13 @@ class Experiment:
     def servo(self, goal, orientation, dt):
         actual = self.sim.site_pose("pinch_center")
         rotation = Rotation.from_matrix(actual[:3, :3])
-        linear = clamp_norm(5. * (goal - actual[:3, 3]), .12)
-        angular = clamp_norm(4. * (orientation * rotation.inv()).as_rotvec(), .8)
         mujoco.mj_jacSite(self.m, self.d, self.jacp, self.jacr, self.tcp)
         jac = np.vstack([self.jacp[:, self.dofids], self.jacr[:, self.dofids]])
-        inverse = jac.T @ np.linalg.solve(jac @ jac.T + .04**2 * np.eye(6), np.eye(6))
         measured = self.d.qpos[self.qids]
-        velocity = inverse @ np.r_[linear, angular]
-        velocity += (np.eye(7) - np.linalg.pinv(jac, rcond=1e-6) @ jac) @ (.08 * (self.home - measured))
-        velocity *= min(1., .8 / max(abs(velocity).max(), 1e-12))
-        self.command = np.clip(self.command + velocity * dt, measured - .07, measured + .07)
         bounds = np.array([self.m.jnt_range[self.m.joint(n).id] for n in self.names])
-        self.command = np.clip(self.command, bounds[:, 0] + .005, bounds[:, 1] - .005)
+        self.command = command_step(jac, goal - actual[:3, 3],
+                                    (orientation * rotation.inv()).as_rotvec(),
+                                    measured, self.command, self.home, bounds, dt)
         self.sim.command(self.names, self.command)
 
     def move(self, label, goal, orientation, duration=2., grip=None, wait=True, support_stop=False,

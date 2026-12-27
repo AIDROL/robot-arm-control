@@ -27,7 +27,7 @@ def test_reference_requires_matching_six_markers_and_all_frames():
     obs = {int(k): dict(row, frames=[{'exposure_us': t} for t in (30, 50, 70)]) for k, row in reference.items()}
     assert set(id1_task.check_debug_scene(p, reference, obs)) == set(obs)
     for marker in obs:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=f"海康未识别 ID {marker:02d}"):
             id1_task.check_debug_scene(p, reference, {k: v for k, v in obs.items() if k != marker})
         for change in (dict(xy_mm=[6, 2]), dict(frames=obs[marker]['frames'][:-1])):
             with pytest.raises(ValueError):
