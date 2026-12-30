@@ -7,6 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
+from arm.bench_layout import require_mzi_layout
+from arm import bench_geometry, mzi_optics
 from arm.geometry import ArmError, checked_transform
 from arm.m02 import (EMPTY_SWEEP_WEIGHT_MM_PER_RAD, GAP_MM, max_empty_sweep_rad,
                      park_pose, pending_pickups, pickup_reach_warnings, ranked_orders)
@@ -84,11 +86,27 @@ def _nominal(order, problem, rows, targets, start):
     return dict(result, found=True, park=parking)
 
 
-def analyze(problem, rows, start):
+def analyze(problem, rows, start, *, optical=False):
     """Use int-keyed observations and T_base_from_tcp (metres) for offline ranking."""
     start = checked_transform(start)
+    if optical:
+        protocol = mzi_optics.load_protocol()
+        problem, optical_plan = mzi_optics.plan(problem, protocol, usb=True)
     targets, points, radii = _geometry(problem, rows)
     pending = pending_pickups(problem, rows)
+    sources = {i: row['xy_mm'] for i, row in rows.items()}
+    final = {i: points[i] if i in pending else sources[i] for i in IDS}
+    beam = None
+    if optical:
+        # A tag inside the motion deadband may still miss the optical aperture.
+        # Check the predicted final poses, retaining measurements for skipped items.
+        poses = {i: [*final[i], (targets[i] if i in pending else rows[i])['yaw_deg']] for i in IDS}
+        centers = mzi_optics.centers_for(protocol['parts'], poses)
+        mzi_optics.check_protocol(protocol, poses, centers)
+        optical_plan['predicted_trace'] = mzi_optics.trace(protocol['parts'], poses, centers)
+        beam = {i: c + [0., 0., bench_geometry.TABLE_Z_MM] for i, c in centers.items()}
+    require_mzi_layout(problem, final, radii, sources=sources, direct_moves=pending, gap_mm=GAP_MM,
+                       optical_centers=beam)
     candidates = ranked_orders(problem, rows, start, pending=pending)
     ranked = []
     for travel, seq in candidates:
@@ -99,12 +117,16 @@ def analyze(problem, rows, start):
                     and dist(points[i], rows[j]["xy_mm"]) < radii[i] + radii[j] + GAP_MM]
     report = dict(
         hardware_authorized=False,
-        scope="仅离线占位和名义 IK。模型从 TCP 反解起始关节，未验证实机关节、碰撞、线缆、手眼或试提。",
+        scope="离线检查台面、支架、顶标间预期光路和名义 IK。未验证实际光轴、实机关节、线缆、手眼或试提。",
         order=None, pending=pending, skipped=sorted(IDS.difference(pending)), targets=targets,
         occupancy_precedence=dependencies, candidate_count=len(ranked) if pending else 0,
         reach_warnings=pickup_reach_warnings({i: rows[i] for i in pending}),
         loaded_xy_mm={i: dist(rows[i]["xy_mm"], points[i]) for i in pending},
         nominal_ik=[])
+    if optical:
+        report.update(optical_plan=optical_plan, scope='仅限离线。假设按设计调整支杆和镜面，未验证实机光轴或抓放。')
+        if not optical_plan['predicted_trace']['valid']:
+            return dict(report, status='alignment_required')
     if not pending:
         return dict(report, order=[], status="already_placed")
     for _, order, travel, sweep in ranked[:3]:
@@ -121,12 +143,13 @@ def main(argv=None):
     parser.add_argument("overhead", type=Path, help="overhead.json")
     parser.add_argument("status", type=Path, help="含 tcp 的记录或记录列表，列表取最后一项")
     parser.add_argument("--problem", type=Path, default=ROOT.parents[1] / "configs/probe/mzi.json")
+    parser.add_argument("--optical", action="store_true", help="按 ROE 光心反推底座并在原 USB 工作区校验近屏方案")
     args = parser.parse_args(argv)
     try:
         rows = {int(k): v for k, v in json.loads(args.overhead.read_text()).items()}
         status = json.loads(args.status.read_text())
         start = (status[-1] if isinstance(status, list) else status)["tcp"]
-        result = analyze(json.loads(args.problem.read_text()), rows, start)
+        result = analyze(json.loads(args.problem.read_text()), rows, start, optical=args.optical)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         return int(result["order"] is None)
     except (OSError, ValueError, KeyError, IndexError, TypeError, ImportError, ArmError) as error:

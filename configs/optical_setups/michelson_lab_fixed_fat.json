@@ -1,6 +1,6 @@
 {
   "schema_version": "michelson-full-assembly-v1",
-  "description": "Aligned workbench with the ID01 laser proxy along world +Y and fixed ID02 screen facing world -Y. No routed detector leg is configured.",
+  "description": "WDIT2012 offline design. Keep mirror posts as the height datum, raise splitter 4.6996 mm, lower laser and screen 13 mm vs previous simulation. Screen faces the return port. Not a measured setup.",
   "input_power_W": 0.001,
   "wavelength_m": 6.328e-07,
   "gaussian_waist_m": 0.002,
@@ -12,9 +12,9 @@
       "id": "lens_1",
       "role": "laser",
       "optical_center_world_m": [
-        0.0,
-        0.096,
-        0.9018996
+        0.35,
+        0.016,
+        0.9288996
       ],
       "yaw_rad": 0.0
     },
@@ -22,9 +22,9 @@
       "id": "pinhole",
       "role": "splitter",
       "optical_center_world_m": [
-        0.0,
-        0.346,
-        0.8842
+        0.35,
+        0.266,
+        0.9288996
       ],
       "yaw_rad": 0.0,
       "splitter_optics_yaw_deg": -45.0
@@ -33,9 +33,9 @@
       "id": "lens_2",
       "role": "reference_mirror",
       "optical_center_world_m": [
-        0.0,
-        0.55,
-        0.8888996
+        0.35,
+        0.47,
+        0.9288996
       ],
       "yaw_rad": 3.141592653589793
     },
@@ -43,19 +43,19 @@
       "id": "beam_splitter",
       "role": "detector",
       "optical_center_world_m": [
-        -0.2218577,
-        0.3231319,
-        0.9018996
+        0.49,
+        0.266,
+        0.9288996
       ],
-      "yaw_rad": 3.141592653589793
+      "yaw_rad": 1.5707963267948966
     },
     {
       "id": "mirror",
       "role": "adjustable_mirror",
       "optical_center_world_m": [
-        -0.204,
-        0.346,
-        0.8888996
+        0.146,
+        0.266,
+        0.9288996
       ],
       "yaw_rad": 1.5707963267948966
     }
@@ -76,7 +76,7 @@
     "angle_limit_rad": 0.032,
     "accept_visibility": 0.95
   },
-  "workbench_profile": "lab_46x34",
+  "workbench_profile": "wdit2012",
   "carrier_step_ids": {
     "pinhole": 4,
     "lens_2": 21,
@@ -91,7 +91,7 @@
   },
   "part_geometry": {
     "pinhole": {
-      "height_above_table_m": 0.207,
+      "height_above_table_m": 0.2116996,
       "marker_in_body_m": [
         0,
         0,
@@ -148,7 +148,7 @@
       "marker_relief_m": 0.0015
     },
     "lens_1": {
-      "height_above_table_m": 0.2098996,
+      "height_above_table_m": 0.1968996,
       "marker_in_body_m": [
         0,
         0,
@@ -167,7 +167,7 @@
       "marker_relief_m": 0.0015
     },
     "beam_splitter": {
-      "height_above_table_m": 0.2082496,
+      "height_above_table_m": 0.1952496,
       "marker_in_body_m": [
         0,
         0,
@@ -223,5 +223,60 @@
   "fixed_components": [
     "beam_splitter"
   ],
-  "fixed_screen_position_source": "Hik ID02 top-marker projection from layout-review.json; optical-centre offset and height are provisional"
+  "registration_status": "unconfirmed",
+  "staging_poses": {
+    "lens_1": {
+      "position_m": [
+        -0.25,
+        0.26,
+        0.9428996
+      ],
+      "quaternion_wxyz": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    "pinhole": {
+      "position_m": [
+        0.52,
+        -0.25,
+        0.9576996
+      ],
+      "quaternion_wxyz": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    "lens_2": {
+      "position_m": [
+        -0.32,
+        -0.345,
+        0.953
+      ],
+      "quaternion_wxyz": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    "mirror": {
+      "position_m": [
+        0.26,
+        -0.345,
+        0.953
+      ],
+      "quaternion_wxyz": [
+        1,
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "design_only": true
 }

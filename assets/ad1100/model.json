@@ -1,0 +1,111 @@
+{
+  "model": "AD1100V1",
+  "source": "AD1100V1 Camera Stand 20250717.STEP",
+  "source_sha256": "15e0268ac8920be0bdbd7010990ca6d370e7c53e5e268ce27248167f6d4e0c34",
+  "mesh_sha256": "7ddd84d058e2dd04d52115cbd2b243c4b40a4051084c7b68e8a1fc89cf913b96",
+  "length_unit": "m",
+  "frame": "Flange origin at arm-side plate surface, +X toward camera, +Z toward TCP",
+  "origin_step_mm": [
+    -24.440287528,
+    130.433175727,
+    -222.707588764
+  ],
+  "R_wrist_from_step": [
+    [
+      -0.0,
+      -0.0,
+      -1.0
+    ],
+    [
+      1.0,
+      0.0,
+      -0.0
+    ],
+    [
+      0.0,
+      -1.0,
+      0.0
+    ]
+  ],
+  "flange_hole_pcd_mm": 50.0,
+  "locating_pin_xy_mm": [
+    0.0,
+    -25.0
+  ],
+  "camera_holes_xy_mm": [
+    [
+      67.5,
+      -22.5
+    ],
+    [
+      67.5,
+      22.5
+    ]
+  ],
+  "parts": {
+    "washers": {
+      "instances": 2,
+      "triangles": 512,
+      "bounds_mm": [
+        [
+          60.65,
+          -29.35,
+          2.5
+        ],
+        [
+          74.35,
+          29.34099,
+          3.0
+        ]
+      ]
+    },
+    "contacts": {
+      "instances": 12,
+      "triangles": 3432,
+      "bounds_mm": [
+        [
+          -7.33964,
+          20.7301,
+          -2.3
+        ],
+        [
+          7.34712,
+          25.26992,
+          1.7
+        ]
+      ]
+    },
+    "plate": {
+      "instances": 1,
+      "triangles": 3864,
+      "bounds_mm": [
+        [
+          -37.5,
+          -37.5,
+          -0.0
+        ],
+        [
+          75.5,
+          37.5,
+          3.0
+        ]
+      ]
+    },
+    "insulator": {
+      "instances": 1,
+      "triangles": 2068,
+      "bounds_mm": [
+        [
+          -12.72491,
+          19.85,
+          0.1
+        ],
+        [
+          12.73,
+          26.15,
+          2.9
+        ]
+      ]
+    }
+  }
+}

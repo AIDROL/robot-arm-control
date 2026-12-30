@@ -18,12 +18,18 @@ from scipy.optimize import least_squares
 from scipy.interpolate import PchipInterpolator
 from scipy.spatial.transform import Rotation
 
+if __package__:
+    from . import lab_workbench
+else:
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from simulation.mujoco import lab_workbench
 
-TABLE_Z = 0.76
+TABLE_Z = 0.76  # legacy trajectory datum. The WDIT2012 floor is 800 mm below the top.
 BLOCK_HALF_WIDTH = 0.025
 BLOCK_HALF_HEIGHT = 0.040
 BLOCK_Z = TABLE_Z + BLOCK_HALF_HEIGHT
-PICKUP_Y = 0.55
+PICKUP_Y = 0.42  # keep the central pickup away from the right gantry post
 TARGET_Y = 0.35
 SOURCE_SLOT_XS = (-0.32, -0.16, 0.00, 0.16, 0.32)
 TARGET_XS = (-0.18, -0.09, 0.00, 0.09, 0.18)
@@ -130,6 +136,11 @@ def random_start_poses(
             if np.min(np.linalg.norm(targets - point, axis=1)) < MIN_TARGET_SPACING:
                 continue
             if any(np.linalg.norm(point - other) < MIN_SOURCE_SPACING for other in positions):
+                continue
+            try:
+                lab_workbench.require_footprint_clear((point[1]*1000, -point[0]*1000), 65., 200.)
+                lab_workbench.post_waypoint([*point, 0.], [*point, 0.])
+            except ValueError:
                 continue
             positions.append(point)
             break
@@ -325,7 +336,10 @@ def make_scene(
             from global_camera import configure_vision_scene
         configure_vision_scene(spec)
     if spec_modifier is not None:
+        # Full experiment builders own their layout, including archived replays.
         spec_modifier(spec)
+    else:
+        lab_workbench.apply_layout(spec, TABLE_Z)
     return spec.compile()
 
 
@@ -447,6 +461,7 @@ def _schedule_once(
     planning_state.qpos[:] = data.qpos
     mujoco.mj_forward(model, planning_state)
     collision_state = mujoco.MjData(model)
+    gantry = lab_workbench.GantryGuard(model)
     table_geom = model.geom("workbench").id
     object_geoms = {model.geom(f"{name}_collision").id: name for name, _ in COMPONENTS}
     arm_geoms: set[int] = set()
@@ -476,13 +491,23 @@ def _schedule_once(
                              active_name: str) -> tuple[float | None, str | None]:
         obstacles = {table_geom, *(geom for geom, name in object_geoms.items()
                                    if name != active_name)}
-        steps = max(2, int(np.ceil(np.max(np.abs(end_q - start_q)) /
-                                   PLANNER_JOINT_STEP)))
+        step = .025 if gantry.enabled else PLANNER_JOINT_STEP
+        steps = max(2, int(np.ceil(np.max(np.abs(end_q - start_q)) / step)))
         smallest = 0.04
         for fraction in np.linspace(0.0, 1.0, steps + 1):
             collision_state.qpos[:] = planning_state.qpos
             collision_state.qpos[qpos_ids] = start_q + fraction * (end_q - start_q)
             mujoco.mj_forward(model, collision_state)
+            if gantry.enabled and grip > 0 and active_name in object_geoms.values():
+                # Predict the upright proxy at the pinch point during transfer.
+                load = collision_state.joint(f'{active_name}_free').qpos
+                load[:3] = collision_state.site_xpos[site] - [0., 0., GRASP_Z_OFFSET]
+                load[3:] = (Rotation.from_matrix(collision_state.site_xmat[site].reshape(3, 3))
+                            * place_orientation.inv()).as_quat()[[3, 0, 1, 2]]
+                mujoco.mj_forward(model, collision_state)
+            violation = gantry.violation(collision_state)
+            if violation:
+                return None, violation
             for contact in collision_state.contact[: collision_state.ncon]:
                 if ((contact.geom1 in arm_geoms and contact.geom2 in obstacles)
                         or (contact.geom2 in arm_geoms and contact.geom1 in obstacles)):
@@ -607,8 +632,14 @@ def _schedule_once(
     ) -> None:
         nonlocal q
         path = [q]
+        corner = lab_workbench.post_waypoint(start, end) if gantry.enabled else None
         for fraction in np.linspace(1 / steps, 1, steps):
-            point = np.asarray(start) + fraction * (np.asarray(end) - start)
+            if corner is None:
+                point = np.asarray(start) + fraction * (np.asarray(end) - start)
+            elif fraction <= .5:
+                point = np.asarray(start) + 2 * fraction * (corner - start)
+            else:
+                point = corner + (2 * fraction - 1) * (end - corner)
             if yaw_start is not None and yaw_end is not None:
                 current_yaw = yaw_start + fraction * (yaw_end - yaw_start)
                 waypoint_orientation = Rotation.from_euler("z", current_yaw) * orientation
@@ -799,7 +830,12 @@ def run(
         if body == gripper_body:
             gripper_geoms.add(geom)
 
+    gantry = lab_workbench.GantryGuard(model)
+
     def control(_model: mujoco.MjModel, state: mujoco.MjData) -> None:
+        violation = gantry.violation(state)
+        if violation:
+            raise RuntimeError(f'Gantry clearance: {violation}')
         index = min(int(np.searchsorted(ends, state.time, side="right")), len(segments) - 1)
         segment = segments[index]
         start = 0.0 if index == 0 else ends[index - 1]
@@ -917,7 +953,7 @@ if __name__ == "__main__":
     mode.add_argument("--randomize", dest="randomize", action="store_true", default=True,
                       help="Scatter start poses across the table (default)")
     mode.add_argument("--fixed", dest="randomize", action="store_false",
-                      help="Use the original staging row for comparison")
+                      help="Use a fixed staging row clear of the camera frame")
     parser.add_argument("--seed", type=int, help="Repeatable random scene seed")
     parser.add_argument("--yaw-range-deg", type=float, default=30, help="Random yaw half-range")
     parser.add_argument(

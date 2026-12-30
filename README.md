@@ -1,3 +1,13 @@
+## MuJoCo · LBTEK AFT2012 table
+
+The [WDIT2012 site profile](docs/wdit2012.md) uses the supplied AFT2012 STEP mesh. The MV-CU120-10UC lens is 1090 mm above the tabletop. The calibrated 4024 × 3036 simulation exports raw `hik.png` and rectified `hik_rectified.png`. All six markers fit in the simulated near and far views. The older USB workspace still leaves tags 02, 05 and 22 outside the frame. The three bench scenes also include the D435 and AD1100V1 wrist plate with separate collision shapes. The wrist hand-eye transform remains unverified. Gantry, Base and cable positions remain photo estimates. The MZI planner uses the same obstacles. The previous Michelson probe puts ID22 at the right post. **Keep the historical `run-michelson --execute` workflow off this bench.**
+
+```bash
+.venv/bin/python -m simulation.mujoco.bench_scene --mode photo --output runs/bench-preview --render
+```
+
+For Isaac Sim alignment, use the [MZI optical layout and frame conventions](docs/mzi-optical-layout.md) and the [near and far MuJoCo reference exports](docs/reference/mzi). These references describe the nominal six-component design before grasping and settling.
+
 ## MZI USB control · six components
 
 See the [MZI developer guide](docs/mzi-usb-development.md) for the current six-part layout, offline regression suite and site prerequisites. The Michelson workflow below uses a separate layout and entry point.
@@ -22,7 +32,7 @@ The video shows the simulated robot picking and placing all five optical compone
 
 ![Simulated detector phase scans after assembly and after fixed FAT alignment](docs/media/fixed-fat-phase-scan.png)
 
-## Run the Workflow
+## Run the historical Michelson workflow
 
 Run these commands from the repository root.
 

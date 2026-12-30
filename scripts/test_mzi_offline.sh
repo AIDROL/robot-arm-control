@@ -7,6 +7,7 @@ unset PYTHONPATH
 export OPENBLAS_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 exec "${ROBOT_ARM_PYTHON:-python3}" -B -m pytest -q \
   tests/test_geometry.py \
+  tests/test_bench_layout.py \
   tests/test_hardware_problem.py \
   tests/test_mzi.py \
   tests/test_network_camera.py \

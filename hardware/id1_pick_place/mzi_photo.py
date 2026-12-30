@@ -7,7 +7,8 @@ from arm.safety import cancellation_signal, require_authorization
 from arm.sim_batch import plan_stroke
 from arm.sim_joint import SimJointPlanner, SimPlanError
 from arm.sim_dispatch import compile_stroke
-from arm.sim_clearance import _link_boxes
+from arm.m02 import GAP_MM
+from arm.sim_clearance import _link_boxes, arm_fixture_gap
 from arm.native_linear import FIRMWARE, check_profile, require_default_ik
 from mzi_sim_probe import _connection, _empty
 import id1_task as bench
@@ -74,6 +75,15 @@ def _rear_entry(tcp, q):
     return True
 
 
+def require_photo_clearance(model, line):
+    gap, fixture, body = arm_fixture_gap(model, line.q_rad, line.tcp_m)
+    if gap < GAP_MM:
+        raise ArmError('PHOTO_LINK_CLEARANCE', f'{body} / {fixture} {gap:.2f} mm')
+    for name, center, extent in _link_boxes(model, line.q_rad, line.tcp_m):
+        if (center[:, 2] - extent[:, 2]).min() < 250.:
+            raise ArmError('PHOTO_LINK_CLEARANCE', name)
+
+
 def entry_strokes(start, q, motion, *, native=False, native_scope=None, timed_model=False):
     """No XY below the transit plane. Never home blindly from an unknown pose."""
     xyz = start[:3,3]
@@ -136,9 +146,7 @@ def entry_strokes(start, q, motion, *, native=False, native_scope=None, timed_mo
                     or np.max(line.tcp_m[:,2,2]) > -np.cos(np.deg2rad(5.))
                     or np.max(np.abs(np.diff(line.q_rad,axis=0)/np.diff(line.t_s)[:,None])) > np.deg2rad(10.)):
                 raise ArmError('PHOTO_ROUTE_REJECTED','空爪启动弧线超出已建模范围')
-        for name, center, extent in _link_boxes(model,line.q_rad,line.tcp_m):
-            if (center[:,2]-extent[:,2]).min() < 250.:
-                raise ArmError('PHOTO_LINK_CLEARANCE',name)
+        require_photo_clearance(model, line)
         strokes.append(('park',goal,speed,acceleration))
         q, start = line.q_end, line.tcp_m[-1]
     require_photo(start,q)

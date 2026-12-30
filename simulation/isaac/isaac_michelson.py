@@ -80,8 +80,10 @@ sources = (("isaac_michelson.py", "isaac"), ("isaac_michelson_backend.py", "isaa
            ("live_stream.py", "isaac"), ("isaac_michelson_live.py", "isaac"),
            ("display_rendering.py", "isaac"), ("optical_device_visuals.py", ""),
            ("fixed_mirror.py", "mujoco"))
-if requested_layout.get('workbench_profile') == 'lab_46x34':
-    sources += (('lab_workbench.py', 'mujoco'),)
+if requested_layout.get('workbench_profile'):
+    sources += (('lab_workbench.py', 'mujoco'), ('fixed_carrier.py', 'mujoco'),
+                ('bench_geometry.py', '../hardware/id1_pick_place/arm'),
+                ('bench_layout.py', '../hardware/id1_pick_place/arm'))
 if fixed_alignment:
     sources += (("fixed_fat_feedback.py", "isaac"),)
 if standard_optics:

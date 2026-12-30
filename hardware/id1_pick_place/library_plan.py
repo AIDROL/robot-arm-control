@@ -4,6 +4,7 @@ from itertools import permutations, combinations
 import json
 import numpy as np
 import yaml
+from arm.bench_layout import LayoutBlocked, require_mzi_layout
 from arm.m02 import GAP_MM, pickup_reach_warnings
 from arm.problem import base_radius, follows_constraints, order_constraints
 from library_ik import IK, trial
@@ -46,6 +47,8 @@ def gap(a,b,p):
 def orders(src,goal,r,problem):
     # Disk sweeps on the table, even for the lifted section. Not a 3D clearance check.
     goal={**goal,**{i:src[i] for i in FIXED}}
+    require_mzi_layout(problem, {i: goal[i][:2] for i in IDS}, r,
+                       sources={i: src[i][:2] for i in IDS}, direct_moves=MOVING, gap_mm=GAP_MM)
     for scene in (src,goal):
         for i,j in combinations(IDS,2):
             if np.linalg.norm(scene[i][:2]-scene[j][:2])<r[i]+r[j]+GAP_MM:return []
@@ -92,11 +95,17 @@ def analyze(problem,src,goal):
     hw,eye=settings()
     r=radii(problem)
     solver=IK(.172)
-    sequences=orders(src,goal,r,problem)
+    blocked = None
+    try:
+        sequences=orders(src,goal,r,problem)
+    except LayoutBlocked as error:
+        sequences=[]
+        blocked=str(error)
     single={i:cycle(solver,i,problem,src,goal,hw,eye) for i in MOVING}
     warnings=pickup_reach_warnings({i:dict(xy_mm=v[:2]) for i,v in src.items() if i in MOVING})
     result=dict(source_xy_yaw={k:v.tolist() for k,v in src.items()},standalone_ik=single,
                 reach_advisories=warnings,planar_candidates=len(sequences),candidate=None,
+                layout_rejection=blocked,
                 best_planar_gap_mm=sequences[0]['min_gap_mm'] if sequences else None)
     if not warnings and all(t['found'] for t in single.values()):
         for seq in sequences:
@@ -146,13 +155,15 @@ def main():
     recommendation=proposed(src,problem)
     measured=analyze(problem,src,goal)
     alternative=analyze(problem,recommendation,goal)
-    result=dict(fixed_ids=list(FIXED),moving_ids=list(MOVING),scope='Offline only. First nominal observation through final retreat. No live start, park, environment, contact, cable or 3D collision validation. Never dispatch.',
+    result=dict(fixed_ids=list(FIXED),moving_ids=list(MOVING),scope='Offline only. Bench, gantry and nominal beam corridors from tag XY. No live start, park, contact, cable or optical alignment validation. Never dispatch.',
                 hardware_authorized=False,screen_radius_assumed_mm=85 if problem['markers']['2'].get('base_size_mm') is None else None,
                 target_xy_yaw={k:v.tolist() for k,v in goal.items() if k in MOVING},measured=measured,proposed=alternative)
     result['draft_problem']=fixed_obstacle_problem(problem,src,measured['candidate']['order']) if measured['candidate'] else None
     (out/'library-plan.json').write_text(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
     print('当前姿态的取料提示',measured['reach_advisories'])
     for name,data in [('实测',measured),('21 调整（非实测）',alternative)]:
+        if data['layout_rejection']:
+            print(name, data['layout_rejection'])
         print(name,'平面候选',data['planar_candidates'],'连续 IK',data['candidate']['order'] if data['candidate'] else '未通过')
     print('仅限离线检查，不能据此执行。')
     return 0 if measured['candidate'] else 1

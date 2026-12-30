@@ -18,7 +18,8 @@ def joint_names():
     return tuple(f'{mirror}_fat_{axis}' for mirror in MIRRORS for axis in ('yaw', 'pitch'))
 
 
-def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGHT, replace_carrier=False):
+def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGHT, replace_carrier=False,
+                     front_y=None):
     """Replace the source housing visuals and extend its contact model to the CAD assembly."""
     import mujoco
     import numpy as np
@@ -41,6 +42,14 @@ def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGH
                   mass=.098 * rod_length / .100, friction=[1.5, .01, .0001], rgba=[0., 0., 0., 0.])
     optic = body
     optic_center = OPTICAL_CENTER
+    half_thickness = .0002
+    if front_y is not None:
+        # The CAD has an empty Ø25.55 seat. For the ROE layout, fit a
+        # Ø25.4 disk from that shoulder to the specified reflecting face.
+        if alignment is not None or not OPTICAL_CENTER[1] < front_y <= .015864:
+            raise ValueError('Mirror front must fit the rigid AMM seat')
+        half_thickness = (front_y - OPTICAL_CENTER[1]) / 2
+        optic_center = (0., front_y, OPTICAL_CENTER[2])
     if alignment is not None:
         limit = float(alignment['angle_limit_rad'])
         if not np.isfinite(limit) or not 0. < limit <= .05:
@@ -66,6 +75,10 @@ def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGH
                 continue
             label = f'{name}_cad_{index:02d}'
             vertices = meshes[f'points_{index}']
+            if front_y is not None and part['name'] == 'v4GB__T79-2000____________________M4__6':
+                # The loose CAD set screw protrudes into the empty seat to
+                # r=12.50 mm. Back it out to the edge of the Ø25.4 insert.
+                vertices = vertices + np.array([-1., 0., 1.]) * (.0002 / np.sqrt(2.))
             if part['name'] == 'v4rod' and body_height != BODY_HEIGHT:
                 vertices = vertices.copy()
                 vertices[:, 2] = rod_top + (vertices[:, 2] - rod_top) * rod_length / .100
@@ -96,6 +109,9 @@ def add_fixed_mirror(spec, body, name, alignment=None, *, body_height=BODY_HEIGH
     half = np.sqrt(.5)
     optic.add_site(name=f'{name}_optical_axis', pos=optic_center,
                   quat=[half, -half, 0., 0.], size=[.0005], rgba=[0., 0., 0., 0.])
+    disk = np.array(optic_center)
+    if front_y is not None:
+        disk[1] -= half_thickness
     optic.add_geom(name=f'{name}_reflective_surface', type=mujoco.mjtGeom.mjGEOM_CYLINDER,
-                  pos=optic_center, quat=[half, -half, 0., 0.], size=[.0127, .0002],
+                  pos=disk, quat=[half, -half, 0., 0.], size=[.0127, half_thickness],
                   rgba=[.8, .86, .92, 1.], contype=0, conaffinity=0, mass=0.)

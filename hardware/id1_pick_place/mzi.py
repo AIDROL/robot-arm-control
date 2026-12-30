@@ -15,6 +15,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 import id1_task as bench
+from arm.bench_layout import require_mzi_layout
 from arm.camera import FreshFrames
 from arm.config import load_config
 from arm.geometry import ArmError, checked_transform, rotation_error
@@ -98,6 +99,12 @@ def check_configuration(problem):
         for a, b in combinations(radii, 2):
             if dist(target_xy(targets[a]), target_xy(targets[b])) < radii[a] + radii[b] + GAP_MM:
                 issues.append(f'{position} ID{a:02d} 与 ID{b:02d} 目标间距不足')
+        if set(radii) == IDS:
+            try:
+                require_mzi_layout(problem, {i: target_xy(t) for i, t in targets.items()},
+                                   radii, gap_mm=GAP_MM)
+            except ValueError as error:
+                issues.append(f'{position} {error}')
     if problem['registration_status'] != 'confirmed':
         issues.append('实机布局基准尚未确认')
     if problem['camera_crosscheck_verified'] is not True:

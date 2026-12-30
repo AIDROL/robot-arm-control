@@ -1,0 +1,36 @@
+{
+  "model": "RealSense D435",
+  "source": "https://github.com/realsenseai/realsense-ros/blob/ros2-master/realsense2_description/meshes/d435.dae",
+  "source_sha256": "42f3b66f47a1f8f425a2e4dc07c1d9c283183167d8441f520a15623d98f9bf78",
+  "mesh_sha256": "dabd705792e0cf869a6de6ecd64415641bd38361de214601df8e365cde537c00",
+  "length_unit": "m",
+  "frame": "DAE, origin at front center, +Z outward, RGB lens at +X",
+  "bounds_mm": [
+    [
+      -44.9142,
+      -12.5,
+      -25.0547
+    ],
+    [
+      45.0001,
+      12.5,
+      0.0
+    ]
+  ],
+  "rear_holes_xy_mm": [
+    [
+      -22.5,
+      0.0
+    ],
+    [
+      22.5,
+      0.0
+    ]
+  ],
+  "dropped_degenerate_faces": 56,
+  "triangles": {
+    "case": 159924,
+    "bezel": 50469,
+    "optics": 20737
+  }
+}

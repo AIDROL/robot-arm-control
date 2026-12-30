@@ -1,6 +1,6 @@
 """Ideal wrist RGB-D proxy; not a calibrated RealSense D435 sensor model.
 
-Mount remains provisional. RGB FOV and 1280x720 minimum depth are constrained
+The extrinsics come from the compiled mount. RGB FOV and minimum depth are constrained
 to the D435 profile; stereo optics, calibrated intrinsics and noise are omitted.
 Image/depth estimator cannot access object state.
 """
@@ -29,6 +29,19 @@ E_FROM_D[:3, 3] = POSITION
 def add_camera(spec):
     spec.body('xarm_gripper_base_link').add_camera(
         name='wrist_rgbd', pos=POSITION, xyaxes=[*right, *up], fovy=RGB_VERTICAL_FOV_DEG)
+
+
+def hand_from_camera(model):
+    """Fixed RGB optical frame in gripper coordinates, shared by planning and capture."""
+    camera = model.camera('wrist_rgbd')
+    if camera.bodyid[0] != model.body('xarm_gripper_base_link').id:
+        raise ValueError('Unexpected wrist camera parent')
+    rotation = np.empty(9)
+    mujoco.mju_quat2Mat(rotation, camera.quat)
+    transform = np.eye(4)
+    transform[:3, :3] = rotation.reshape(3, 3) @ np.diag([1., -1., -1.])
+    transform[:3, 3] = camera.pos
+    return transform
 
 
 def refine(rgb, depth, K, world_from_camera, coarse, marker_id, timestamp, geometry=profiles.PROXY,
@@ -113,7 +126,8 @@ def capture(model, data, output: Path, coarse, marker_id, invalid_depth=False):
     tool = data.body('xarm_gripper_base_link')
     W_FROM_E = np.eye(4)
     W_FROM_E[:3, :3], W_FROM_E[:3, 3] = tool.xmat.reshape(3, 3), tool.xpos
-    W_FROM_D = W_FROM_E @ E_FROM_D
+    hand_eye = hand_from_camera(model)
+    W_FROM_D = W_FROM_E @ hand_eye
     geometry = profiles.for_model(model)
     result, overlay = refine(rgb, depth, K, W_FROM_D, coarse, marker_id, float(data.time), geometry)
     result['housing_geometry'] = geometry.id
@@ -122,7 +136,7 @@ def capture(model, data, output: Path, coarse, marker_id, invalid_depth=False):
     np.save(output / 'wrist_depth_m.npy', depth)
     preview = np.uint8(np.clip(np.nan_to_num(depth, nan=1.) / .6, 0, 1) * 255)
     cv2.imwrite(str(output / 'wrist_depth.png'), cv2.applyColorMap(preview, cv2.COLORMAP_TURBO))
-    result.update({'K': K.tolist(), 'T_tool_camera': E_FROM_D.tolist(),
+    result.update({'K': K.tolist(), 'T_tool_camera': hand_eye.tolist(),
                    'T_world_tool': W_FROM_E.tolist(), 'T_world_camera': W_FROM_D.tolist(),
                    'depth_units': 'metres, optical z', 'distortion': [0.] * 5,
                    'sensor_model': 'ideal_rgbd_proxy_not_D435',

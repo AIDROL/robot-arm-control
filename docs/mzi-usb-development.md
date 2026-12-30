@@ -1,5 +1,7 @@
 # 六件 MZI 控制程序开发说明
 
+两套六件布局都使用 [WDIT2012 工作台与海康相机架](wdit2012.md) 的几何约束。基座和相机架坐标目前来自照片估计。请保持现场注册为未确认，待实测后再复核净空和光轴。
+
 这条开发分支包含 xArm7、G2、海康顶视相机与 D435 腕部相机的 USB 控制代码。主入口为 [run-mzi-autoarm](../run-mzi-autoarm)。当前装配读取 [mzi-left-screen.json](../configs/probe/mzi-left-screen.json)，ID01 激光器在 Base 负 X，ID02 光屏在正 X 的 Near 位。另一份 [mzi.json](../configs/probe/mzi.json) 保留早期布局供对照。两份配置默认均未确认现场基准，网络地址只用作占位。
 
 ## 在新克隆上开发

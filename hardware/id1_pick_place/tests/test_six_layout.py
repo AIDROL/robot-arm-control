@@ -39,6 +39,11 @@ def test_six_nominal_chain_and_occupancy(scene, monkeypatch, left_screen):
         for row in rows.values():
             row["xy_mm"][0] *= -1
             row["yaw_deg"] = 180 - row["yaw_deg"]
+        # Mirroring the historical row puts two pickups on the Base cables.
+        with pytest.raises(ValueError, match="arm_base_leads"):
+            six.analyze(p, rows, start)
+        rows[4]["xy_mm"] = [-370., 200.]
+        rows[22]["xy_mm"] = [-200., 200.]
         start[0, 3] *= -1
     before = json.dumps([p, rows])
     out = six.analyze(p, rows, start)
@@ -103,3 +108,20 @@ def test_preserve_failure_clues_and_bound_search(scene, monkeypatch):
     assert out["order"] is None
     assert out["candidate_count"] > len(out["nominal_ik"]) == 3
     assert all(item["failed_at"] in six.IDS for item in out["nominal_ik"])
+
+
+def test_optical_design_and_deadband(scene):
+    p, rows, start = scene
+    p = json.loads((six.ROOT.parents[1] / "configs/probe/mzi-left-screen.json").read_text())
+    design, plan = six.mzi_optics.plan(p, usb=True)
+    for i, row in rows.items():
+        t = design["markers"][str(i)]["target"]
+        row.update(xy_mm=[t["x_mm"], t["y_mm"]], yaw_deg=t["yaw_deg"])
+    r = six.analyze(p, rows, start, optical=True)
+    assert r["status"] == "already_placed" and r["optical_plan"]["predicted_trace"]["valid"]
+    assert r["targets"][21] == plan["poses"][21]["target"]
+    assert not r["hardware_authorized"]
+    rows[21]["yaw_deg"] += 1.
+    r = six.analyze(p, rows, start, optical=True)
+    assert r["status"] == "alignment_required" and r["order"] is None
+    assert r["pending"] == [] and not r["optical_plan"]["predicted_trace"]["valid"]

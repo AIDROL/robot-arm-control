@@ -10,7 +10,8 @@ from math import atan2, degrees, hypot, isfinite, radians
 import numpy as np
 
 from .geometry import ArmError, checked_transform, wrap_yaw, yaw_of
-from .m02 import require_mzi_pickup_margin
+from .m02 import GAP_MM, require_mzi_pickup_margin
+from .sim_clearance import tool_fixture_gap
 
 
 @dataclass(frozen=True)
@@ -108,9 +109,19 @@ def _options(flow, start, info, canceled):
         for alternate in range(count):
             view, flipped, cycle = flow.nominal_cycle(start, xyz, yaw, observation_path=path,
                                                        alternate_grasp=bool(alternate))
+            # Drop blocked views before beam-width pruning. The final FK
+            # screen separately inspects the actual arm and loaded trajectory.
+            if _blocked(start, cycle):
+                continue
             choice = CycleChoice(marker_id, path, style, float(view), bool(flipped), cycle,
                                  index * count + alternate, {})
             yield choice, _trace(start, cycle)
+
+
+def _blocked(start, steps):
+    path = np.stack([start, *(step[1] for step in steps)])
+    gap, _ = tool_fixture_gap(path)
+    return gap < GAP_MM
 
 
 def _extend(plan, trace, *, choice=None, parking=None):
@@ -193,7 +204,9 @@ def rank_sequences(flows, start, observations, *, start_j7_rad, park=True, beam_
                     endpoint = end.tobytes()
                     if endpoint not in park_cache:
                         steps = flow.park_steps(end)
-                        park_cache[endpoint] = steps, _trace(end, steps)
+                        park_cache[endpoint] = None if _blocked(end, steps) else (steps, _trace(end, steps))
+                    if park_cache[endpoint] is None:
+                        continue
                     steps, tail = park_cache[endpoint]
                     plan = _extend(plan, tail, parking=steps)
                 expanded.append(plan)

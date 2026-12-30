@@ -1,0 +1,463 @@
+{
+  "hardware_authorized": false,
+  "frame": "Base XY, Z above table, mm",
+  "screen": "far",
+  "protocol_sha256": {
+    "crob_0_init.json": "8cf1d06919065e57499b9443a0248d51f9c44b98000e025506a92824010d4462",
+    "roe_bench_v1.7.json": "6276b5bf8fae4d0bd3c61159d1ab5997224c68095394b81564a754836da6c3e2"
+  },
+  "shift_mm": [
+    25.0,
+    110.0
+  ],
+  "poses": {
+    "1": {
+      "template": "O03-FN-06",
+      "target": {
+        "x_mm": -384.0,
+        "y_mm": -220.0,
+        "yaw_deg": 0
+      },
+      "crob_yaw_deg": 270.0,
+      "local_offset_mm": [
+        0.0,
+        4.0,
+        135.0
+      ],
+      "tag_height_mm": 203.0,
+      "support_delta_mm": 2.721112000000005,
+      "radius_mm": 442.55621111899444,
+      "optical_center_mm": [
+        -380.0,
+        -220.0,
+        135.0
+      ],
+      "axis": [
+        1.0,
+        6.123233995736766e-17,
+        0.0
+      ]
+    },
+    "2": {
+      "template": "S01-MN-07",
+      "target": {
+        "x_mm": 327.0,
+        "y_mm": -370.0,
+        "yaw_deg": 180
+      },
+      "crob_yaw_deg": 90.0,
+      "local_offset_mm": [
+        0.0,
+        37.0,
+        135.0
+      ],
+      "tag_height_mm": 193.0,
+      "support_delta_mm": -8.315879999999993,
+      "radius_mm": 493.7904413817667,
+      "optical_center_mm": [
+        290.0,
+        -370.0,
+        135.0
+      ],
+      "axis": [
+        -1.0,
+        6.123233995736766e-17,
+        0.0
+      ]
+    },
+    "4": {
+      "template": "O02-MN-04",
+      "target": {
+        "x_mm": -220.0,
+        "y_mm": -220.0,
+        "yaw_deg": 0
+      },
+      "crob_yaw_deg": 270.0,
+      "local_offset_mm": [
+        0.0,
+        0.0,
+        135.0
+      ],
+      "tag_height_mm": 217.8,
+      "support_delta_mm": 20.47,
+      "radius_mm": 311.1269837220809,
+      "optical_center_mm": [
+        -220.0,
+        -220.0,
+        135.0
+      ],
+      "axis": [
+        0.7071067811865475,
+        0.7071067811865475,
+        0.0
+      ]
+    },
+    "5": {
+      "template": "O02-MN-05",
+      "target": {
+        "x_mm": -20.0,
+        "y_mm": -370.0,
+        "yaw_deg": 0
+      },
+      "crob_yaw_deg": 270.0,
+      "local_offset_mm": [
+        0.0,
+        0.0,
+        135.0
+      ],
+      "tag_height_mm": 217.8,
+      "support_delta_mm": 19.786,
+      "radius_mm": 370.5401462729781,
+      "optical_center_mm": [
+        -20.0,
+        -370.0,
+        135.0
+      ],
+      "axis": [
+        0.7071067811865475,
+        0.7071067811865475,
+        0.0
+      ]
+    },
+    "21": {
+      "template": "O01-MA-02",
+      "target": {
+        "x_mm": -11.51471862576143,
+        "y_mm": -211.51471862576142,
+        "yaw_deg": -135
+      },
+      "crob_yaw_deg": 135.0,
+      "local_offset_mm": [
+        0.0,
+        12.0,
+        135.0
+      ],
+      "tag_height_mm": 213.10039999999998,
+      "support_delta_mm": 12.830399999999969,
+      "radius_mm": 211.82791350614178,
+      "optical_center_mm": [
+        -20.0,
+        -220.0,
+        135.0
+      ],
+      "axis": [
+        -0.7071067811865475,
+        -0.7071067811865477,
+        0.0
+      ]
+    },
+    "22": {
+      "template": "O01-MA-03",
+      "target": {
+        "x_mm": -228.48528137423858,
+        "y_mm": -378.4852813742386,
+        "yaw_deg": 45
+      },
+      "crob_yaw_deg": 315.0,
+      "local_offset_mm": [
+        0.0,
+        12.0,
+        135.0
+      ],
+      "tag_height_mm": 213.10039999999998,
+      "support_delta_mm": 14.799352999999968,
+      "radius_mm": 442.10477493644146,
+      "optical_center_mm": [
+        -220.0,
+        -370.0,
+        135.0
+      ],
+      "axis": [
+        0.7071067811865475,
+        0.7071067811865476,
+        0.0
+      ]
+    }
+  },
+  "outside_usb_workspace": [
+    1,
+    4,
+    21
+  ],
+  "trace": {
+    "valid": true,
+    "transmitted_first": {
+      "valid": true,
+      "hits": [
+        {
+          "id": 4,
+          "xyz_mm": [
+            -220.0,
+            -220.0,
+            135.0
+          ],
+          "miss_mm": 0.0,
+          "incidence_deg": 45.0,
+          "aperture_margin_mm": 9.658542930388009,
+          "reflected": false
+        },
+        {
+          "id": 21,
+          "xyz_mm": [
+            -20.00000000000003,
+            -220.0,
+            135.0
+          ],
+          "miss_mm": 2.842170943040401e-14,
+          "incidence_deg": 45.00000000000001,
+          "aperture_margin_mm": 11.490847404170974,
+          "reflected": true
+        },
+        {
+          "id": 5,
+          "xyz_mm": [
+            -19.999999999999996,
+            -370.0,
+            135.0
+          ],
+          "miss_mm": 3.552713678800501e-15,
+          "incidence_deg": 45.0,
+          "aperture_margin_mm": 9.015075759508246,
+          "reflected": true
+        },
+        {
+          "id": 2,
+          "xyz_mm": [
+            290.0,
+            -370.0,
+            135.0
+          ],
+          "miss_mm": 0.0,
+          "incidence_deg": 0.0,
+          "aperture_margin_mm": 43.547000000000004,
+          "reflected": false
+        }
+      ],
+      "length_mm": 819.9999999999999,
+      "direction": [
+        1.0000000000000004,
+        0.0,
+        0.0
+      ]
+    },
+    "reflected_first": {
+      "valid": true,
+      "hits": [
+        {
+          "id": 4,
+          "xyz_mm": [
+            -220.0,
+            -220.0,
+            135.0
+          ],
+          "miss_mm": 0.0,
+          "incidence_deg": 45.0,
+          "aperture_margin_mm": 9.658542930388009,
+          "reflected": true
+        },
+        {
+          "id": 22,
+          "xyz_mm": [
+            -220.00000000000003,
+            -370.0,
+            135.0
+          ],
+          "miss_mm": 2.842170943040401e-14,
+          "incidence_deg": 44.99999999999998,
+          "aperture_margin_mm": 11.582771285725226,
+          "reflected": true
+        },
+        {
+          "id": 5,
+          "xyz_mm": [
+            -20.00000000000003,
+            -369.99999999999994,
+            135.0
+          ],
+          "miss_mm": 6.355287432313019e-14,
+          "incidence_deg": 44.999999999999986,
+          "aperture_margin_mm": 9.015075759508186,
+          "reflected": false
+        },
+        {
+          "id": 2,
+          "xyz_mm": [
+            290.0,
+            -369.9999999999999,
+            135.0
+          ],
+          "miss_mm": 1.1368683772161603e-13,
+          "incidence_deg": 0.0,
+          "aperture_margin_mm": 43.54699999999988,
+          "reflected": false
+        }
+      ],
+      "length_mm": 820.0,
+      "direction": [
+        1.0,
+        2.220446049250313e-16,
+        0.0
+      ]
+    },
+    "screen_separation_mm": 1.1368683772161603e-13,
+    "direction_difference": 4.965068306494546e-16,
+    "angular_separation_mrad": 4.965068306494546e-13,
+    "path_difference_mm": 1.1368683772161603e-13
+  },
+  "original_tags_with_corrected_mounts": {
+    "valid": false,
+    "transmitted_first": {
+      "hits": [
+        {
+          "id": 4,
+          "xyz_mm": [
+            -245.0,
+            -330.0,
+            132.278888
+          ],
+          "miss_mm": 17.74888799999998,
+          "incidence_deg": 45.0,
+          "aperture_margin_mm": -8.082991159087632,
+          "reflected": false
+        }
+      ],
+      "valid": false,
+      "failed_id": 4,
+      "reason": "aperture"
+    },
+    "reflected_first": {
+      "hits": [
+        {
+          "id": 4,
+          "xyz_mm": [
+            -245.0,
+            -330.0,
+            132.278888
+          ],
+          "miss_mm": 17.74888799999998,
+          "incidence_deg": 45.0,
+          "aperture_margin_mm": -8.082991159087632,
+          "reflected": true
+        }
+      ],
+      "valid": false,
+      "failed_id": 4,
+      "reason": "aperture"
+    }
+  },
+  "height_only_correction": {
+    "valid": false,
+    "transmitted_first": {
+      "hits": [
+        {
+          "id": 4,
+          "xyz_mm": [
+            -245.0,
+            -330.0,
+            135.0
+          ],
+          "miss_mm": 0.0,
+          "incidence_deg": 45.0,
+          "aperture_margin_mm": 9.665896840912348,
+          "reflected": false
+        },
+        {
+          "id": 21,
+          "xyz_mm": [
+            -61.970562748477164,
+            -330.0,
+            135.0
+          ],
+          "miss_mm": 12.000000000000027,
+          "incidence_deg": 45.00000000000001,
+          "aperture_margin_mm": -0.47059868530468374,
+          "reflected": true
+        }
+      ],
+      "valid": false,
+      "failed_id": 21,
+      "reason": "aperture"
+    },
+    "reflected_first": {
+      "hits": [
+        {
+          "id": 4,
+          "xyz_mm": [
+            -245.0,
+            -330.0,
+            135.0
+          ],
+          "miss_mm": 0.0,
+          "incidence_deg": 45.0,
+          "aperture_margin_mm": 9.665896840912348,
+          "reflected": true
+        },
+        {
+          "id": 22,
+          "xyz_mm": [
+            -245.00000000000003,
+            -463.02943725152284,
+            135.0
+          ],
+          "miss_mm": 12.000000000000037,
+          "incidence_deg": 44.99999999999998,
+          "aperture_margin_mm": -0.3786748037504426,
+          "reflected": true
+        }
+      ],
+      "valid": false,
+      "failed_id": 22,
+      "reason": "aperture"
+    }
+  },
+  "mesh_rays": [
+    {
+      "leg": [
+        1,
+        4
+      ],
+      "length_mm": 160.0,
+      "first_opaque_surface": "ID21_reflective_surface"
+    },
+    {
+      "leg": [
+        4,
+        21
+      ],
+      "length_mm": 200.0,
+      "first_opaque_surface": "ID21_reflective_surface"
+    },
+    {
+      "leg": [
+        21,
+        5
+      ],
+      "length_mm": 150.00000000000003,
+      "first_opaque_surface": null
+    },
+    {
+      "leg": [
+        4,
+        22
+      ],
+      "length_mm": 150.0,
+      "first_opaque_surface": "ID22_reflective_surface"
+    },
+    {
+      "leg": [
+        22,
+        5
+      ],
+      "length_mm": 200.0,
+      "first_opaque_surface": "screen_card"
+    },
+    {
+      "leg": [
+        5,
+        2
+      ],
+      "length_mm": 310.00000000000006,
+      "first_opaque_surface": "screen_card"
+    }
+  ]
+}

@@ -295,13 +295,15 @@ class WristController(PlacementController):
         # geometry, not from an object ground-truth query.
         pose = np.array(next(iter(kwargs['object_poses'].values())))
         marker = pose[:3, 3] + pose[:3, :3] @ np.array([0, 0, self.geometry.top_z])
-        phase = self.phases[0]
+        index = next(i for i, p in enumerate(self.phases) if p.label.endswith(': pregrasp'))
+        phase = self.phases[index]
         R = phase.orientation.as_matrix()
-        camera_position = phase.position + R @ (wrist_camera.POSITION - np.array([0, 0, .14]))
-        forward = R @ wrist_camera.E_FROM_D[:3, 2]
+        hand_eye = wrist_camera.hand_from_camera(self.model)
+        camera_position = phase.position + R @ (hand_eye[:3, 3] - self.model.site(self.site).pos)
+        forward = R @ hand_eye[:3, 2]
         depth = float(forward @ (marker - camera_position))
         offset_z = (wrist_camera.PREGRASP_DEPTH_M - depth) / -forward[2]
-        self.phases[0] = replace(phase, position=phase.position + [0, 0, offset_z])
+        self.phases[index] = replace(phase, position=phase.position + [0, 0, offset_z])
 
     def advance(self, state):
         if self.phase.label.endswith(': pregrasp') and not self.refined:
@@ -338,7 +340,6 @@ def run(seed: int, name: str, output: Path, hide_marker=False, record_gif=False,
               "scope": "single global + wrist RGB-D pick/place" if not coarse_only else "global-only pick/place",
               "coarse_only": coarse_only, "invalid_wrist_depth": invalid_wrist_depth,
               "injected_coarse_offset_mm": list(coarse_offset_mm),
-              "resolution": [vision.WIDTH, vision.HEIGHT],
               "localization_prior": "known-height upright housings on fixed table",
               "hide_target_marker": hide_marker}
     report['placement_strategy'] = placement_strategy
@@ -361,6 +362,8 @@ def run(seed: int, name: str, output: Path, hide_marker=False, record_gif=False,
     elif data is None:
         raise ValueError('shared model requires shared data; refusing to reset scene')
     start_time = float(data.time)
+    width, height = vision.resolution(model)
+    report["resolution"] = [width, height]
     geometry = profiles.for_model(model)
     report['housing_geometry'] = geometry.id
     report['target_layout'] = scene.target_layout_id(model)
@@ -450,7 +453,7 @@ def run(seed: int, name: str, output: Path, hide_marker=False, record_gif=False,
         next_view_sync = 0.
         release_hook_called=False
         support_hook_called=False
-        with mujoco.Renderer(model, height=vision.HEIGHT, width=vision.WIDTH) as renderer:
+        with mujoco.Renderer(model, height=height, width=width, max_geom=3000) as renderer:
             pacer=SimulationPacer(data.time,speed,enabled=live_viewer is not None)
             while data.time - start_time < 120:
                 if live_viewer is not None and not live_viewer.is_running():
@@ -502,7 +505,10 @@ def run(seed: int, name: str, output: Path, hide_marker=False, record_gif=False,
                                                for p in controller.phases]
                 placement_diagnostics.observe(data, controller)
                 if controller.failed:
-                    report["failure_code"] = 'SEATING_TIMEOUT' if controller.failed.startswith('SEATING_TIMEOUT') else "MOTION_TIMEOUT"
+                    if controller.failed.startswith('Gantry clearance'):
+                        report['failure_code'] = 'GANTRY_CLEARANCE'
+                    else:
+                        report["failure_code"] = 'SEATING_TIMEOUT' if controller.failed.startswith('SEATING_TIMEOUT') else "MOTION_TIMEOUT"
                     break
                 # Evaluation is separate from the source of control targets.
                 evaluator.observe(model, data, controller)
@@ -514,9 +520,9 @@ def run(seed: int, name: str, output: Path, hide_marker=False, record_gif=False,
                     transitions.append({"phase": label, "time": float(data.time)})
                     last_phase = label
                     if label.endswith((": transfer", ": release", ": retreat")):
-                        renderer.update_scene(data, camera="global_a")
+                        rgb = vision.render_rgb(renderer, data, "global_a")
                         cv2.imwrite(str(output / f"{label.split(': ')[1]}.png"),
-                                    cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR))
+                                    cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
                 if data.time >= next_trace:
                     trace.append({"time": float(data.time), "phase": label,
                                   "tcp_world_m": data.site_xpos[controller.site].tolist(),
@@ -538,9 +544,9 @@ def run(seed: int, name: str, output: Path, hide_marker=False, record_gif=False,
                         break
                 mujoco.mj_step(model, data)
                 pacer.wait(data.time)
-            renderer.update_scene(data, camera="global_a")
+            rgb = vision.render_rgb(renderer, data, "global_a")
             cv2.imwrite(str(output / "final.png"),
-                        cv2.cvtColor(renderer.render(), cv2.COLOR_RGB2BGR))
+                        cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
         report["phases"] = transitions
         report["evaluation"] = evaluator.result(data, controller)
         if precision:
@@ -578,6 +584,7 @@ def run(seed: int, name: str, output: Path, hide_marker=False, record_gif=False,
         report['elapsed_simulation_seconds'] = float(data.time-start_time)
         if monitor is not None:
             report['camera_preview'] = {'resolution': [640, 360],
+                                        'global_resolution': [640, round(640 * height / width)],
                                         'requested_simulation_fps': camera_fps,
                                         'frame_count': monitor.status['sequence']}
         write_json(output / "trace.json", trace)

@@ -29,6 +29,10 @@ def load_layout(path=CONFIG):
     if config['schema_version']!='michelson-full-assembly-v1':raise ValueError('Unknown Michelson assembly schema')
     if tuple(c['id'] for c in config['components'])!=tuple(n for n,_ in scene.COMPONENTS):raise ValueError('Inventory order mismatch')
     bench_geometry = config.get('bench_capture', config).get('part_geometry', {})
+    lab = config.get('workbench_profile') == lab_workbench.PROFILE
+    if config.get('workbench_profile') is not None and not lab:
+        raise ValueError('Unknown workbench profile, check table registration')
+    table_z = lab_workbench.TABLE_Z if lab else scene.TABLE_Z
     targets={}
     for item in config['components']:
         R=Rotation.from_euler('z',item['yaw_rad']).as_matrix()
@@ -38,7 +42,7 @@ def load_layout(path=CONFIG):
             from .standard_optics import splitter_geometry
             _, offset = splitter_geometry(item.get('splitter_optics_yaw_deg', 0.))
         T=np.eye(4);T[:3,:3]=R;T[:3,3]=np.array(item['optical_center_world_m'])-R@np.array(offset)
-        height = T[2,3]-scene.TABLE_Z
+        height = T[2,3]-table_z
         if item['id'] in bench_geometry:
             marker = bench_geometry[item['id']]
             if not np.isclose(height + marker['marker_in_body_m'][2], marker['height_above_table_m'], atol=1e-6):
@@ -47,17 +51,19 @@ def load_layout(path=CONFIG):
             raise ValueError('Fixed FAT optical height must match its CAD support rod')
         if not uses_fixed_fat(config) and abs(height-STL.body_height)>1e-6:
             raise ValueError('Post height mismatch')
-        if config.get('workbench_profile') == lab_workbench.PROFILE:
-            if (np.any(T[:2, 3] - .027 < lab_workbench.TABLE_MIN)
-                    or np.any(T[:2, 3] + .027 > lab_workbench.TABLE_MAX)):
-                raise ValueError(f"Target outside lab bench: {item['id']}")
-        elif np.any(abs(T[:2,3]-[0,.13])>[.53,.47]):raise ValueError('Target outside supported table')
+        if not lab and np.any(abs(T[:2,3]-[0,.13])>[.53,.47]):raise ValueError('Target outside supported table')
         targets[item['id']]=T
+    if lab:
+        lab_workbench.check_michelson(config, targets)
     return config,targets
 
 
 def make_scene(config,targets):
     fixed = uses_fixed_fat(config)
+    lab = config.get('workbench_profile') == lab_workbench.PROFILE
+    table_z = lab_workbench.TABLE_Z if lab else scene.TABLE_Z
+    if lab:
+        lab_workbench.check_michelson(config, targets)
     capture = config.get('bench_capture')
     marker_ids = config.get('marker_ids') if capture is None else capture['marker_ids']
     bench_geometry = (capture or config).get('part_geometry', {})
@@ -67,23 +73,17 @@ def make_scene(config,targets):
                        if marker_ids is None or item['id'] in marker_ids)
 
     def configure(spec):
-        if config.get('workbench_profile') == lab_workbench.PROFILE:
-            lab_workbench.apply_layout(spec, scene.TABLE_Z)
+        if lab:
+            lab_workbench.apply_layout(spec)
         if capture is not None and 'base_mounting_height_m' in capture:
-            spec.body('link_base').pos[2] = scene.TABLE_Z + capture['base_mounting_height_m']
+            mounting = table_z + capture['base_mounting_height_m']
+            if lab and not np.isclose(mounting, spec.body('link_base').pos[2]):
+                raise ValueError('Bench base mounting height disagrees with survey')
+            spec.body('link_base').pos[2] = mounting
         tool = (capture or config).get('simulation_tool')
         if tool is not None:
-            from .g2_gripper import configure_g2
-            configure_g2(spec)
-            tcp_z = float(tool['tcp_offset_mm']) / 1000.
-            pinch = np.array([0., 0., tcp_z])
-            spec.site('pinch_center').pos = pinch
-            hand_eye = np.asarray(tool['T_tcp_from_camera'], dtype=float)
-            camera = spec.camera('wrist_rgbd')
-            camera.pos = pinch + hand_eye[:3, 3]
-            camera.alt.type = mujoco.mjtOrientation.mjORIENTATION_QUAT
-            usd_axes = hand_eye[:3, :3] @ np.diag([1., -1., -1.])
-            camera.quat = Rotation.from_matrix(usd_axes).as_quat()[[3, 0, 1, 2]]
+            from .wrist_assembly import configure_tool
+            configure_tool(spec, tool, mounted=lab)
         if not fixed:
             mechanics.modify(spec)
             for label in ('lower','upper'):
@@ -95,14 +95,14 @@ def make_scene(config,targets):
             if config.get('fat_mechanical_profile') == 'cad_v1_matching_fixture':
                 from .fat_cad_mechanics import configure
                 configure(spec)
-            spec.body('fat').pos=[*config['fat_staging_xy_m'],.805]
+            spec.body('fat').pos=[*config['fat_staging_xy_m'], table_z + .045]
         for index,item in enumerate(config['components']):
             name=item['id']
             if name not in components:
                 continue
             body=spec.body(name)
             staging = config.get('staging_poses', {}).get(name)
-            staging_z = targets[name][2,3] if fixed else .874
+            staging_z = targets[name][2,3] if fixed else table_z + STL.body_height
             body.pos=[(-.3+.15*index),.50,staging_z] if staging is None else staging['position_m']
             body.quat=[1,0,0,0] if staging is None else staging['quaternion_wxyz']
             if name in fixed_components:
@@ -112,6 +112,10 @@ def make_scene(config,targets):
             marker = bench_geometry.get(name)
             if marker is not None:
                 from .global_camera import TOP_EDGE
+                if lab and marker_ids is not None:
+                    edge = marker.get('marker_size_mm', TOP_EDGE * 1000.) / 1000.
+                    spec.add_numeric(name=f'bench_marker_{marker_ids[name]}',
+                                     data=[edge, table_z + marker['height_above_table_m']])
                 top = spec.site(f'{name}_top_marker')
                 old_origin = np.asarray(top.pos).copy()
                 origin = np.asarray(marker['marker_in_body_m'])
@@ -131,38 +135,20 @@ def make_scene(config,targets):
                 top.quat = Rotation.from_euler('z', yaw, degrees=True).as_quat()[[3,0,1,2]]
             standard = fixed and config.get('standard_optics_hardware') and name not in MIRRORS
             if fixed and name in MIRRORS:
-                support_height = staging_z - scene.TABLE_Z if marker is not None else BODY_HEIGHT
+                support_height = staging_z - table_z if marker is not None else BODY_HEIGHT
                 add_fixed_mirror(spec, body, name, config.get('fixed_fat_alignment'), body_height=support_height,
                                  replace_carrier=name in carrier_ids)
             elif standard:
                 from .standard_optics import add_standard_module
-                add_standard_module(spec, body, name, item['role'], staging_z-scene.TABLE_Z,
+                add_standard_module(spec, body, name, item['role'], staging_z-table_z,
                                     splitter_optics_yaw_deg=item.get('splitter_optics_yaw_deg', 0.))
             elif name != 'mirror':
                 add_mount_targets(spec,body,name)
             if name in carrier_ids:
-                marker_id = carrier_ids[name]
-                legacy = spec.geom(f'{name}_visual')
-                if legacy is not None:
-                    spec.delete(legacy)
-                mesh_name = f'{name}_ID{marker_id:02d}_carrier'
-                asset = Path(__file__).resolve().parents[2] / 'assets/fixed_carriers' / f'ID{marker_id:02d}.npz'
-                with np.load(asset, allow_pickle=False) as mesh:
-                    for suffix, key, color in (
-                        ('', '', [.025, .026, .03, 1.]),
-                        ('_white_rim', 'rim_', [.95, .95, .95, 1.]),
-                        ('_white_relief', 'relief_', [.95, .95, .95, 1.]),
-                    ):
-                        label = mesh_name + suffix
-                        spec.add_mesh(name=label, uservert=mesh[key+'points'].ravel(),
-                                      userface=mesh[key+'faces'].ravel())
-                        body.add_geom(name=label, type=mujoco.mjtGeom.mjGEOM_MESH, meshname=label,
-                                      rgba=color, contype=0, conaffinity=0, mass=0.)
-                body.add_geom(name=mesh_name+'_black_marker_plate', type=mujoco.mjtGeom.mjGEOM_BOX,
-                              pos=[0., 0., .05225], size=[.030, .030, .00025],
-                              rgba=[.025, .026, .03, 1.], contype=0, conaffinity=0, mass=0.)
+                from .fixed_carrier import add_fixed_carrier
+                add_fixed_carrier(spec, body, name, carrier_ids[name])
             if fixed and name not in MIRRORS and not standard:
-                extension = staging_z - scene.TABLE_Z - STL.body_height
+                extension = staging_z - table_z - STL.body_height
                 base = spec.geom(f'{name}_magnetic_base')
                 post = spec.geom(f'{name}_support_post')
                 base.pos[2] -= extension
@@ -191,7 +177,7 @@ def make_scene(config,targets):
                 spec.add_equality(name=name+'_base_latch',type=mujoco.mjtEq.mjEQ_WELD,
                     name1='world',name2=name,objtype=mujoco.mjtObj.mjOBJ_BODY,active=False,
                     data=[0,0,0,0,0,0,1,0,0,0,1],solref=[.002,1],solimp=[.999,.9999,.0001,.5,2])
-            marker=spec.geom('target_'+name);marker.pos[:2]=targets[name][:2,3]
+            marker=spec.geom('target_'+name);marker.pos=[*targets[name][:2,3], table_z+.001]
             marker.quat=Rotation.from_matrix(targets[name][:3,:3]).as_quat()[[3,0,1,2]]
         if not fixed:
             bias=Rotation.from_euler('xz',[.00035,-.0003])

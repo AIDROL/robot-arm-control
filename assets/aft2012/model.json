@@ -1,0 +1,40 @@
+{
+  "model": "LBTEK AFT2012",
+  "source_sha256": "087f0813a0375656024a3bee4749c950995945770dd0249fd0ebb8c203a5e570",
+  "mesh_sha256": "6c12a69aa94c465c3413af3405938a12b1f92a38df5b03abb09dc4d3e5fda954",
+  "length_unit": "m",
+  "frame": "top center, STEP axes",
+  "solids": 25,
+  "triangles": {
+    "pads": 1888,
+    "legs": 12984,
+    "feet": 1592,
+    "rails": 10208,
+    "casters": 33016,
+    "skin": 65004,
+    "core": 8,
+    "bores": 165048
+  },
+  "height_mm": 800.0,
+  "top_center_step_mm": [
+    792.671428571,
+    -350.05,
+    490.0
+  ],
+  "deck_size_mm": [
+    2000.0,
+    1200.0,
+    200.0
+  ],
+  "grid_xy": [
+    78,
+    46
+  ],
+  "pitch_mm": 25.0,
+  "edge_xy_mm": [
+    37.5,
+    37.5
+  ],
+  "bore_diameter_mm": 6.0,
+  "bore_depth_mm": 3.0
+}

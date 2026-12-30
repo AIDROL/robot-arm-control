@@ -1,4 +1,4 @@
-"""Two 4K global RGB cameras: rendered ArUco -> PnP -> world pose.
+"""Rendered ArUco -> PnP -> world pose. One WDIT2012 camera or legacy pair.
 
 The detector only accepts images and calibration. Simulator object state is
 read separately by the diagnostic evaluator, never used as a pose fallback.
@@ -15,8 +15,9 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 try:
-    from . import housing_profile as profiles
+    from . import hik_camera, housing_profile as profiles
 except ImportError:
+    import hik_camera
     import housing_profile as profiles
 
 try:
@@ -129,11 +130,49 @@ def overview_camera(model):
     return camera
 
 
+def resolution(model):
+    return (hik_camera.WIDTH, hik_camera.HEIGHT) if hik_camera.enabled(model) else (WIDTH, HEIGHT)
+
+
+def bench_markers(model):
+    """Configured top-tag edge and plane in metres, independent of scene state."""
+    markers = {}
+    for i in range(model.nnumeric):
+        name = model.numeric(i).name
+        if name.startswith('bench_marker_'):
+            start = model.numeric_adr[i]
+            markers[int(name.rsplit('_', 1)[1])] = tuple(model.numeric_data[start:start+2].tolist())
+    return markers
+
+
+def distortion(model, camera):
+    return hik_camera.D.copy() if hik_camera.enabled(model, camera) else np.zeros(5)
+
+
+def render_rgb(renderer, data, camera):
+    """Use raw sensor geometry for every consumer of the lab overhead view."""
+    model = renderer.model
+    near = model.vis.map.znear
+    try:
+        if camera in CAMERAS:
+            # Avoid depth fighting between tag cells at the FAT near plane.
+            model.vis.map.znear = max(near, .01)
+        if hik_camera.enabled(model, camera):
+            return hik_camera.render(renderer, data)
+        renderer.update_scene(data, camera=camera)
+        return renderer.render().copy()
+    finally:
+        model.vis.map.znear = near
+
+
 def calibration(model, data, camera: str, width: int, height: int):
     camera_id = model.camera(camera).id
-    focal = height / (2 * np.tan(np.deg2rad(model.cam_fovy[camera_id]) / 2))
-    K = np.array([[focal, 0, (width - 1) / 2],
-                  [0, focal, (height - 1) / 2], [0, 0, 1]])
+    if hik_camera.enabled(model, camera):
+        K = hik_camera.matrix(width, height)
+    else:
+        focal = height / (2 * np.tan(np.deg2rad(model.cam_fovy[camera_id]) / 2))
+        K = np.array([[focal, 0, (width - 1) / 2],
+                      [0, focal, (height - 1) / 2], [0, 0, 1]])
     T = np.eye(4)
     # MuJoCo camera: right, up, backward. OpenCV: right, down, forward.
     T[:3, :3] = data.cam_xmat[camera_id].reshape(3, 3) @ np.diag([1, -1, -1])
@@ -141,8 +180,21 @@ def calibration(model, data, camera: str, width: int, height: int):
     return K, T
 
 
+def square_poses(square, pinhole, K):
+    """IPPE alternatives plus a planar iterative estimate for head-on tags.
+
+    At a rotation of exactly pi, IPPE can return an invalid rotation vector
+    for the correct translation. All candidates still face the same checks.
+    """
+    for method in (cv2.SOLVEPNP_IPPE_SQUARE, cv2.SOLVEPNP_ITERATIVE):
+        _, rotations, translations, _ = cv2.solvePnPGeneric(square, pinhole, K, None, flags=method)
+        for rv, tv in zip(rotations, translations):
+            if np.isfinite(rv).all() and np.isfinite(tv).all() and tv[2, 0] > 0:
+                yield rv, tv
+
+
 def locate(rgb: np.ndarray, K: np.ndarray, world_from_camera: np.ndarray,
-           marker_plane_z: float):
+           marker_plane_z: float, distortion=None, *, markers=None):
     """No access to MuJoCo model/data or object ground truth."""
     params = cv2.aruco.DetectorParameters()
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -153,40 +205,44 @@ def locate(rgb: np.ndarray, K: np.ndarray, world_from_camera: np.ndarray,
     cv2.aruco.drawDetectedMarkers(overlay, corners, ids)
     estimates = []
     for points, marker_id in zip(corners, [] if ids is None else ids.flatten()):
-        if not 0 <= marker_id < 5:  # side markers belong to the future FAT pipeline
+        if markers:
+            if marker_id not in markers:
+                continue
+            edge, plane = markers[marker_id]
+        elif 0 <= marker_id < 5:
+            edge, plane = TOP_EDGE, marker_plane_z
+        else:
             continue
-        h = TOP_EDGE / 2
+        h = edge / 2
         object_points = np.array([[-h, h, 0], [h, h, 0],
                                   [h, -h, 0], [-h, -h, 0]], dtype=np.float64)
         image_points = points.reshape(4, 2).astype(np.float64)
-        _, rvecs, tvecs, _ = cv2.solvePnPGeneric(
-            object_points, image_points, K, np.zeros(5),
-            flags=cv2.SOLVEPNP_IPPE_SQUARE)
+        pinhole = hik_camera.undistort_pixels(image_points, K, distortion)
         candidates = []
-        for rvec, tvec in zip(rvecs, tvecs):
+        for rvec, tvec in square_poses(object_points, pinhole, K):
             camera_from_marker = np.eye(4)
             camera_from_marker[:3, :3] = cv2.Rodrigues(rvec)[0]
             camera_from_marker[:3, 3] = tvec.ravel()
             world_from_marker = world_from_camera @ camera_from_marker
-            if tvec[2, 0] <= 0 or world_from_marker[2, 2] < 0.8:
+            if world_from_marker[2, 2] < 0.8:
                 continue
-            projected = cv2.projectPoints(object_points, rvec, tvec, K, np.zeros(5))[0]
+            projected = cv2.projectPoints(object_points, rvec, tvec, K, distortion)[0]
             error = float(np.sqrt(np.mean(np.sum(
                 (projected.reshape(4, 2) - image_points) ** 2, axis=1))))
             candidates.append((error, world_from_marker, rvec, tvec))
         if not candidates:
             continue
         error, T, rvec, tvec = min(candidates, key=lambda item: item[0])
-        cv2.drawFrameAxes(overlay, K, np.zeros(5), rvec, tvec, TOP_EDGE)
+        cv2.drawFrameAxes(overlay, K, distortion, rvec, tvec, edge)
         raw_pnp = T.copy()
         # Explicit prior: known-height upright housings on a fixed workbench.
         # Intersect observed corner rays with that plane; do not read object state.
         rays = (world_from_camera[:3, :3] @ np.linalg.inv(K)
-                @ np.column_stack((image_points, np.ones(4))).T).T
+                @ np.column_stack((pinhole, np.ones(4))).T).T
         origin = world_from_camera[:3, 3]
         if np.any(np.abs(rays[:, 2]) < 1e-8):
             continue
-        distances = (marker_plane_z - origin[2]) / rays[:, 2]
+        distances = (plane - origin[2]) / rays[:, 2]
         if np.any(distances <= 0):
             continue
         world_corners = origin + distances[:, None] * rays
@@ -197,8 +253,8 @@ def locate(rgb: np.ndarray, K: np.ndarray, world_from_camera: np.ndarray,
         T[:3, 3] = world_corners.mean(axis=0)
         estimated_edge = float(np.mean(np.linalg.norm(
             np.roll(world_corners, 1, axis=0) - world_corners, axis=1)))
-        scale_ok = abs(estimated_edge - TOP_EDGE) / TOP_EDGE <= 0.1
-        valid = error <= 2.0 and scale_ok
+        scale_ok = abs(estimated_edge - edge) / edge <= 0.1
+        valid = bool(error <= 2.0 and scale_ok)
         estimates.append({"id": int(marker_id), "T_world_marker": T.tolist(),
                           "raw_pnp_T_world_marker": raw_pnp.tolist(),
                           "method": "known_height_plane_and_upright_yaw",
@@ -210,34 +266,35 @@ def locate(rgb: np.ndarray, K: np.ndarray, world_from_camera: np.ndarray,
     return estimates, overlay, len(rejected)
 
 
-def capture_observations(model, data, output: Path, width=WIDTH, height=HEIGHT):
+def capture_observations(model, data, output: Path, width=None, height=None):
     """Capture images and fixed camera calibration, without object state reads."""
     geometry = profiles.for_model(model)
-    marker_plane_z = scene.TABLE_Z + geometry.body_height + geometry.top_z
+    table = model.geom('workbench')
+    marker_plane_z = table.pos[2] + table.size[2] + geometry.body_height + geometry.top_z
+    markers = bench_markers(model)
+    default_width, default_height = resolution(model)
+    width = default_width if width is None else width
+    height = default_height if height is None else height
     cameras = {}
-    with mujoco.Renderer(model, height=height, width=width) as renderer:
+    with mujoco.Renderer(model, height=height, width=width, max_geom=3000) as renderer:
         for camera in CAMERAS:
+            if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, camera) < 0:
+                continue
             K, T = calibration(model, data, camera, width, height)
             start = perf_counter()
-            near=model.vis.map.znear
-            try:
-                # The close FAT view needs a tiny near plane; global cameras
-                # need depth precision between the coplanar fiducial cells.
-                model.vis.map.znear=max(near,.01)
-                renderer.update_scene(data, camera=camera)
-                rgb = renderer.render().copy()
-            finally:
-                model.vis.map.znear=near
+            D = distortion(model, camera)
+            rgb = render_rgb(renderer, data, camera)
             render_time = perf_counter() - start
             start = perf_counter()
-            estimates, overlay, rejected = locate(rgb, K, T, marker_plane_z)
+            estimates, overlay, rejected = locate(rgb, K, T, marker_plane_z, D, markers=markers)
             detection_time = perf_counter() - start
             cv2.imwrite(str(output / f"{camera}_rgb.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
             cv2.imwrite(str(output / f"{camera}_detections.png"), overlay)
             cameras[camera] = {
-                "K": K.tolist(), "distortion": [0] * 5, "T_world_camera": T.tolist(),
+                "resolution": [width, height], "K": K.tolist(), "distortion": D.tolist(), "T_world_camera": T.tolist(),
                 "simulation_time": float(data.time), "render_seconds": render_time,
                 "housing_geometry": geometry.id,
+                "marker_profile": "bench" if markers else "legacy",
                 "detection_seconds": detection_time, "estimates": estimates,
                 "rejected_candidates": rejected,
             }
@@ -248,6 +305,9 @@ def select_objects(cameras: dict) -> dict:
     """Camera selection and marker-to-object transform; no simulator inputs."""
     observations = {i: [] for i in range(5)}
     for camera, frame in cameras.items():
+        # Physical IDs cannot be interpreted as five-block array indices.
+        if frame.get('marker_profile') == 'bench':
+            continue
         for estimate in frame["estimates"]:
             if estimate["valid"] and estimate["id"] in observations:
                 observations[estimate["id"]].append((camera, estimate))
@@ -321,9 +381,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--output", type=Path, required=True, help="New output directory")
-    parser.add_argument("--width", type=int, default=WIDTH)
-    parser.add_argument("--height", type=int, default=HEIGHT)
+    parser.add_argument("--width", type=int, default=hik_camera.WIDTH)
+    parser.add_argument("--height", type=int, default=hik_camera.HEIGHT)
     args = parser.parse_args()
-    if not 0 < args.width <= WIDTH or not 0 < args.height <= HEIGHT:
-        parser.error("Resolution must be positive and at most 3840 x 2160")
+    if not 0 < args.width <= hik_camera.WIDTH or not 0 < args.height <= hik_camera.HEIGHT:
+        parser.error("Resolution must be positive and at most 4024 x 3036")
     run(args.seed, args.output, args.width, args.height)

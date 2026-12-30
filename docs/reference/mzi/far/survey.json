@@ -1,0 +1,366 @@
+{
+  "mode": "mzi",
+  "registration": "photo_estimate",
+  "frame": "xarm_base_mm",
+  "wrist": {
+    "frame": "link7",
+    "mount": "AD1100V1",
+    "camera": "RealSense D435",
+    "adapter_mm": 3.0,
+    "tcp_mm": [
+      0.0,
+      0.0,
+      172.0
+    ],
+    "nominal_rgb_mm": [
+      67.5,
+      -32.5,
+      23.75
+    ],
+    "hand_eye_status": "unverified",
+    "candidate_rgb_mm": [
+      65.87875,
+      -29.92864,
+      23.7264
+    ],
+    "nominal_to_candidate_deg": 0.3797,
+    "nominal_to_candidate_mm": 3.03988
+  },
+  "platform": {
+    "model": "LBTEK AFT2012",
+    "source_sha256": "087f0813a0375656024a3bee4749c950995945770dd0249fd0ebb8c203a5e570",
+    "mesh_sha256": "6c12a69aa94c465c3413af3405938a12b1f92a38df5b03abb09dc4d3e5fda954",
+    "length_unit": "m",
+    "frame": "top center, STEP axes",
+    "solids": 25,
+    "triangles": {
+      "pads": 1888,
+      "legs": 12984,
+      "feet": 1592,
+      "rails": 10208,
+      "casters": 33016,
+      "skin": 65004,
+      "core": 8,
+      "bores": 165048
+    },
+    "height_mm": 800.0,
+    "top_center_step_mm": [
+      792.671428571,
+      -350.05,
+      490.0
+    ],
+    "deck_size_mm": [
+      2000.0,
+      1200.0,
+      200.0
+    ],
+    "grid_xy": [
+      78,
+      46
+    ],
+    "pitch_mm": 25.0,
+    "edge_xy_mm": [
+      37.5,
+      37.5
+    ],
+    "bore_diameter_mm": 6.0,
+    "bore_depth_mm": 3.0
+  },
+  "top_center_world_m": [
+    -0.375,
+    0.012500000000000011,
+    0.8
+  ],
+  "tabletop_z_mm": -8.0,
+  "table_size_mm": [
+    1200.0,
+    2000.0,
+    200.0
+  ],
+  "table_height_mm": 800.0,
+  "arm_hole": [
+    23.0,
+    24.5
+  ],
+  "gantry": {
+    "post_xy_mm": [
+      [
+        -525.0,
+        25.0
+      ],
+      [
+        575.0,
+        0.0
+      ]
+    ],
+    "camera_xy_mm": [
+      8.0,
+      -65.0
+    ],
+    "bar_underside_above_table_mm": 1105.0,
+    "lens_bottom_above_table_mm": 1090.0,
+    "camera_fov_y_deg": 42.37213022413354,
+    "intrinsics": {
+      "model": "MV-CU120-10UC",
+      "source": "1718.PNG",
+      "reported_rms_px": 0.0685,
+      "resolution": [
+        4024,
+        3036
+      ],
+      "K": [
+        [
+          3917.327732,
+          0.0,
+          2069.558025
+        ],
+        [
+          0.0,
+          3916.462583,
+          1518.586659
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "distortion": [
+        -0.393975467,
+        0.185806317,
+        5.3775e-05,
+        0.001760321,
+        -0.054249685
+      ],
+      "distortion_order": [
+        "k1",
+        "k2",
+        "p1",
+        "p2",
+        "k3"
+      ],
+      "pinhole_fovy_deg": 42.37213022413354,
+      "raw_fov_at_principal_axes_deg": [
+        60.1890262111764,
+        44.90828115570574
+      ]
+    }
+  },
+  "fixtures": [
+    {
+      "name": "gantry_left_foot",
+      "lo_mm": [
+        -540.0,
+        -30.0,
+        -8.0
+      ],
+      "hi_mm": [
+        -510.0,
+        80.0,
+        -2.0
+      ],
+      "margin_mm": 25.0
+    },
+    {
+      "name": "gantry_left_post",
+      "lo_mm": [
+        -540.0,
+        10.0,
+        -2.0
+      ],
+      "hi_mm": [
+        -510.0,
+        40.0,
+        1097.0
+      ],
+      "margin_mm": 25.0
+    },
+    {
+      "name": "gantry_left_brace",
+      "lo_mm": [
+        -510.0,
+        10.0,
+        1052.0
+      ],
+      "hi_mm": [
+        -470.0,
+        40.0,
+        1097.0
+      ],
+      "margin_mm": 40.0
+    },
+    {
+      "name": "gantry_right_foot",
+      "lo_mm": [
+        560.0,
+        -55.0,
+        -8.0
+      ],
+      "hi_mm": [
+        590.0,
+        55.0,
+        -2.0
+      ],
+      "margin_mm": 25.0
+    },
+    {
+      "name": "gantry_right_post",
+      "lo_mm": [
+        560.0,
+        -15.0,
+        -2.0
+      ],
+      "hi_mm": [
+        590.0,
+        15.0,
+        1097.0
+      ],
+      "margin_mm": 25.0
+    },
+    {
+      "name": "gantry_right_brace",
+      "lo_mm": [
+        520.0,
+        -15.0,
+        1052.0
+      ],
+      "hi_mm": [
+        560.0,
+        15.0,
+        1097.0
+      ],
+      "margin_mm": 40.0
+    },
+    {
+      "name": "gantry_crossbar",
+      "lo_mm": [
+        -540.3369486134735,
+        -15.336948613473552,
+        1097.0
+      ],
+      "hi_mm": [
+        590.3369486134735,
+        40.33694861347355,
+        1127.0
+      ],
+      "margin_mm": 40.0
+    },
+    {
+      "name": "gantry_camera_bracket",
+      "lo_mm": [
+        -8.0,
+        -75.0,
+        1127.0
+      ],
+      "hi_mm": [
+        24.0,
+        22.5,
+        1161.0
+      ],
+      "margin_mm": 40.0
+    },
+    {
+      "name": "gantry_camera_housing",
+      "lo_mm": [
+        -10.0,
+        -86.0,
+        1156.0
+      ],
+      "hi_mm": [
+        26.0,
+        -44.0,
+        1204.0
+      ],
+      "margin_mm": 40.0
+    },
+    {
+      "name": "gantry_camera_lens",
+      "lo_mm": [
+        -9.0,
+        -82.0,
+        1082.0
+      ],
+      "hi_mm": [
+        25.0,
+        -48.0,
+        1156.0
+      ],
+      "margin_mm": 40.0
+    },
+    {
+      "name": "arm_base_leads",
+      "lo_mm": [
+        -535.0,
+        -50.0,
+        -8.0
+      ],
+      "hi_mm": [
+        -62.5,
+        95.0,
+        57.0
+      ],
+      "margin_mm": 10.0
+    },
+    {
+      "name": "arm_base_plate",
+      "lo_mm": [
+        -62.5,
+        -90.0,
+        -8.0
+      ],
+      "hi_mm": [
+        62.5,
+        90.0,
+        0.0
+      ],
+      "margin_mm": 0.0
+    },
+    {
+      "name": "arm_base_column",
+      "lo_mm": [
+        -63.0,
+        -63.0,
+        0.0
+      ],
+      "hi_mm": [
+        63.0,
+        63.0,
+        120.0
+      ],
+      "margin_mm": 0.0
+    }
+  ],
+  "marker_xyz_mm": {
+    "ID01_top_marker": [
+      -384.0,
+      -220.0,
+      195.0
+    ],
+    "ID02_top_marker": [
+      327.0,
+      -370.0,
+      185.0
+    ],
+    "ID04_top_marker": [
+      -220.0,
+      -220.0,
+      209.8
+    ],
+    "ID05_top_marker": [
+      -20.0,
+      -370.0,
+      209.8
+    ],
+    "ID21_top_marker": [
+      -11.515,
+      -211.515,
+      205.1
+    ],
+    "ID22_top_marker": [
+      -228.485,
+      -378.485,
+      205.1
+    ]
+  },
+  "optical_plan": "mzi_plan.json"
+}

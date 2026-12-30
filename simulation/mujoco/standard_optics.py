@@ -19,7 +19,8 @@ def splitter_geometry(yaw_deg):
     return turn, turn.apply(SPLITTER_OFFSET)
 
 
-def add_standard_module(spec, body, name, role, body_height, *, splitter_optics_yaw_deg=0.):
+def add_standard_module(spec, body, name, role, body_height, *, splitter_optics_yaw_deg=0.,
+                        splitter_normal=None, external_screen=False):
     """Fit PR-1S, PH-75A and OP-75 to the carrier and seat the optics above it."""
     spec.delete(spec.geom(f'{name}_magnetic_base'))
     spec.delete(spec.geom(f'{name}_support_post'))
@@ -33,8 +34,19 @@ def add_standard_module(spec, body, name, role, body_height, *, splitter_optics_
     offset, optical_quat = (0., .004, -.014), OPTICAL_SITE_ROTATION
     if role == 'splitter':
         splitter_turn, offset = splitter_geometry(splitter_optics_yaw_deg)
+        if splitter_normal is not None:
+            # MBS1455-A glass halves meet at x+y=0 in the STEP. A ROE
+            # diagonal (-1,+1) needs the entire mount turned by 90 degrees.
+            # The legacy Michelson fixture has a separate eccentric mount.
+            x, y, z = splitter_normal
+            if not np.isfinite([x, y, z]).all() or abs(z) > 1e-8 or abs(np.hypot(x, y)-1) > 1e-5:
+                raise ValueError('Expected a horizontal unit splitting-plane normal')
+            splitter_turn = Rotation.from_euler('z', np.arctan2(-x, y))
+            offset = (0., 0., SPLITTER_OFFSET[2])
         site_rotation = Rotation.from_quat(np.asarray(OPTICAL_SITE_ROTATION)[[1, 2, 3, 0]])
         optical_quat = (splitter_turn * site_rotation).as_quat()[[3, 0, 1, 2]]
+    elif role == 'detector' and external_screen:
+        offset = (0., .037, -.004)
     body.add_site(name=f'{name}_optical_axis', pos=offset, quat=optical_quat,
                   size=[.0005], rgba=[0., 0., 0., 0.])
 

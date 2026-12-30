@@ -1,5 +1,7 @@
 {
   "schema_version": "michelson-problem-v1",
+  "workbench_profile": "legacy_michelson",
+  "description": "Historical probe registration. ID22 at Base (550, 0) conflicts with the WDIT2012 camera support. Do not reuse these coordinates on that bench.",
   "simulation_layout": "../optical_setups/michelson_fixed_fat.json",
   "assembly_order": [
     22,

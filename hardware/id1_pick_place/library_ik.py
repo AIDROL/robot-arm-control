@@ -1,15 +1,18 @@
 """Offline, nominal xArm7 IK screen. No controller or motion interface."""
-from pathlib import Path
 import numpy as np
 import mujoco as mj
 from scipy.spatial.transform import Rotation as R
 from arm.geometry import transform, grasp_pose, release_pose, nominal_observation_pose
+from arm.m02 import GAP_MM
+from arm.sim_clearance import arm_fixture_gap
+from arm.sim_joint import SimJointPlanner, TCP_M
 
 class IK:
     def __init__(self, extension):
-        path=Path(__file__).resolve().parents[2]/'assets/xarm7_menagerie/xarm7_nohand.xml'
-        self.m=mj.MjModel.from_xml_path(str(path))
-        self.d=mj.MjData(self.m)
+        if extension != TCP_M:
+            raise ValueError('Nominal bench clearance requires the TCP172 tool')
+        self.planner=SimJointPlanner(calibrated=False)
+        self.m,self.d=self.planner.model,self.planner.data
         self.origin=self.m.body('link_base').pos.copy()
         self.extension=extension
         self.low,self.high=self.m.jnt_range.T
@@ -55,10 +58,14 @@ class IK:
                 q=new
                 qs.append(q)
             else:
+                qs=np.array(qs)
+                gap,fixture,body=arm_fixture_gap(self.planner,qs,self.planner._fk_rows(qs))
+                if gap < GAP_MM:
+                    continue
                 self.endpoint=poses[-1].copy()
                 self.last=qs[-1].copy()
-                qs=np.array(qs)
-                return dict(samples=len(qs),min_joint_margin_deg=float(np.rad2deg(np.minimum(qs-self.low,self.high-qs).min())),
+                return dict(samples=len(qs),min_fixture_clearance_mm=gap,nearest_fixture=fixture,
+                            nearest_body=body,min_joint_margin_deg=float(np.rad2deg(np.minimum(qs-self.low,self.high-qs).min())),
                             peak_sample_step_deg=float(np.rad2deg(np.abs(np.diff(qs,axis=0)).max())))
         return None
 

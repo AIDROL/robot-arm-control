@@ -4,6 +4,8 @@ from math import atan2, dist, hypot, isfinite, sqrt
 
 from scipy.spatial.transform import Rotation
 
+from . import bench_geometry
+from .bench_layout import MZI_IDS, require_mzi_layout
 from .geometry import ArmError, OBSERVATION_TCP_Z_M, transform
 from .problem import HARDWARE_PROBLEM, base_radius, follows_constraints, order_constraints, scene_inventory
 
@@ -143,6 +145,9 @@ def _points(problem, observations):
     for i, j in combinations(source, 2):
         if dist(source[i], source[j]) < radii[i] + radii[j] + GAP_MM:
             raise ValueError(f'初始 ID{i:02d} 和 ID{j:02d} 底座估算间距不足')
+    if (not legacy and problem.get('workbench_profile') == bench_geometry.PROFILE
+            and MZI_IDS.issubset(inventory)):
+        require_mzi_layout(problem, {**source, **target}, radii, sources=source, gap_mm=GAP_MM)
     return source, target, radii
 
 

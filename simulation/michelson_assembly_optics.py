@@ -90,7 +90,12 @@ def from_poses(poses,n=256,capture_folder=None,config=None):
             or abs(np.linalg.det(T[:3,:3])-1)>1e-6):
             raise ValueError('INVALID_OPTICAL_PLANE:'+role)
     field_gain, optics_metadata = splitter_response(config)
-    try:paths=trace(poses, allow_blocked=config.get("fixed_fat_alignment") is not None)
+    try:
+        paths = trace(poses, allow_blocked=config.get("fixed_fat_alignment") is not None)
+        if config.get("workbench_profile"):
+            from simulation.mujoco import lab_workbench
+            if config["workbench_profile"] == lab_workbench.PROFILE:
+                lab_workbench.check_beam_paths(paths)
     except ValueError as error:
         return {'valid':False,'visibility':0.,'reason':str(error),'phase_scan_power_W':[],
             'objective_source':'actual module planes and detector pixels',**optics_metadata},np.zeros((n,n))

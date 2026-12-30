@@ -7,6 +7,11 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from hardware.id1_pick_place.arm import bench_geometry as bench
+from hardware.id1_pick_place.arm.bench_layout import (
+    MICHELSON_LEGS, MZI_IDS, require_beam_clear, require_footprint_clear, require_mzi_layout,
+)
+from hardware.id1_pick_place.arm.m02 import RADII_MM
 from hardware.id1_pick_place.arm.problem import (HARDWARE_PROBLEM, base_radius, fixed_markers,
                                                 order_constraints, scene_inventory, spare_markers)
 from hardware.id1_pick_place.bench_handoff import pose_values
@@ -32,10 +37,13 @@ def finite(value, shape, name):
     return result
 
 
-def simulation_targets(layout):
+def simulation_targets(layout, *, expected_profile=None):
     from simulation.mujoco.michelson_experiment import load_layout, make_scene
 
     config, body_targets = load_layout(layout)
+    if (expected_profile is not None and
+            (expected_profile == bench.PROFILE) != (config.get('workbench_profile') == bench.PROFILE)):
+        raise ValueError('WDIT2012 requires matching simulation and probe bench profiles')
     model = make_scene(config, body_targets)
     base = model.body("link_base")
     base_from_world = Rotation.from_quat(base.quat[[1, 2, 3, 0]]).inv()
@@ -107,8 +115,47 @@ def marker_yaws(marker, *, role, optical_xy, splitter_xy, body_yaw, splitter_lin
     return []
 
 
+def _check_michelson_bench(site, components, observations=None):
+    """Check the registered targets, after marker-to-optical offsets and overrides."""
+    if site['overhead']['base_mounting_height_mm'] != -bench.TABLE_Z_MM:
+        raise ValueError('WDIT2012 base mounting height mismatch')
+    centers = {}
+    for role, row in components.items():
+        xy = row['optical_center_base_xy_mm']
+        if role == 'detector' and 'fixed_screen' in site:
+            spec = site['fixed_screen']
+            marker = spec['marker_id']
+            placement = xy = spec['xy_mm']
+            top = spec['base_z_mm']
+        elif 'target' in row:
+            marker = row['marker_id']
+            spec = site['markers'][str(marker)]
+            placement = (row['target']['x_mm'], row['target']['y_mm'])
+            top = bench.TABLE_Z_MM + spec['height_above_table_mm']
+        else:
+            placement = None
+        centers[role] = (*xy, row['optical_center_sim_base_mm'][2])
+        if placement is not None:
+            # Legacy Michelson jobs use the C02/M02 occupancy disks.
+            radius = (RADII_MM[marker] if marker in RADII_MM and 'base_size_mm' not in spec
+                      and 'base_radius_mm' not in spec else base_radius(marker, spec))
+            try:
+                require_footprint_clear(placement, radius, top)
+                if observations and str(marker) in observations:
+                    observed = observations[str(marker)]
+                    require_footprint_clear(observed['xy_mm'], radius, observed['base_z_mm'])
+            except ValueError as exc:
+                raise ValueError(f'ID{marker:02d} {exc}') from exc
+    for start, end in MICHELSON_LEGS:
+        try:
+            require_beam_clear(centers[start], centers[end])
+        except ValueError as exc:
+            raise ValueError(f'{start} → {end} {exc}') from exc
+
+
 def plan(layout=LAYOUT, site=None, *, swap_mirrors=False):
-    targets, splitter_line_yaw = simulation_targets(layout)
+    profile = site.get('workbench_profile', 'legacy_michelson') if site is not None else None
+    targets, splitter_line_yaw = simulation_targets(layout, expected_profile=profile)
     marker_ids = dict(MARKER_IDS)
     if site is not None and site.get('schema_version') == 'michelson-problem-v1':
         marker_ids = {marker['role']: int(key) for key, marker in site['markers'].items()}
@@ -174,6 +221,10 @@ def plan(layout=LAYOUT, site=None, *, swap_mirrors=False):
                     row["target"] = {"x_mm": round(float(marker_xy[0]), 3),
                                      "y_mm": round(float(marker_xy[1]), 3), "yaw_deg": round(yaws[0], 3)}
         report["components"][role] = row
+    if site is not None:
+        report['workbench_profile'] = profile
+        if profile == bench.PROFILE:
+            _check_michelson_bench(site, report['components'])
     return report
 
 
@@ -195,7 +246,22 @@ def hardware_targets(site):
                 raise ValueError(f"ID{marker_id:02d} 目标 XY 和偏航角必须是有限数值")
             row["target"] = {k: float(target[k]) for k in keys}
         rows[str(marker_id)] = row
-    return {"frame": "xarm_base", "components": rows}
+    report = {"frame": "xarm_base", "components": rows}
+    if site.get('workbench_profile') == bench.PROFILE:
+        report['workbench_profile'] = bench.PROFILE
+        if (MZI_IDS.issubset(inventory)
+                and all('target' in row for row in rows.values())
+                and all(s.get('base_size_mm') or 'base_radius_mm' in s for s in inventory.values())):
+            _check_mzi_bench(site, rows)
+    return report
+
+
+def _check_mzi_bench(site, rows):
+    inventory = scene_inventory(site)
+    targets = {i: (rows[str(i)]['target']['x_mm'], rows[str(i)]['target']['y_mm'])
+               if str(i) in rows else spec['xy_mm'] for i, spec in inventory.items()}
+    radii = {i: base_radius(i, spec) for i, spec in inventory.items()}
+    require_mzi_layout(site, targets, radii)
 
 
 def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smooth=False, transit_only=False):
@@ -220,6 +286,12 @@ def write_tasks(directory, report, site, selected=None, speed_scale=1., *, smoot
             pose_values(spec, spec["marker_id"])
         for spec in spare_markers(site):
             finite(spec["base_z_mm"], (), "spare marker height")
+        if site.get('workbench_profile') == bench.PROFILE and MZI_IDS.issubset(scene_inventory(site)):
+            _check_mzi_bench(site, report['components'])
+    elif site.get('workbench_profile') == bench.PROFILE:
+        if report.get('workbench_profile') != bench.PROFILE:
+            raise ValueError('WDIT2012 placement report required')
+        _check_michelson_bench(site, report['components'])
     tasks = {}
     for row in report["components"].values():
         marker_id = row.get("marker_id")
@@ -350,7 +422,12 @@ def isaac_capture_config(snapshot, report, site, selected=None, layout=LAYOUT):
     if site.get('registration_status') != 'confirmed':
         raise ValueError('Isaac capture requires the measured bench registration')
     config, targets = load_layout(layout)
+    if site.get('workbench_profile') == bench.PROFILE or config.get('workbench_profile') == bench.PROFILE:
+        if any(item.get('workbench_profile') != bench.PROFILE for item in (site, config, report)):
+            raise ValueError('WDIT2012 capture requires matching bench profiles')
     model = make_scene(config, targets)
+    table = model.geom('workbench')
+    table_z = float(table.pos[2] + table.size[2])
     base = model.body('link_base')
     world_from_base = Rotation.from_quat(base.quat[[1, 2, 3, 0]])
     if snapshot is None:
@@ -361,6 +438,8 @@ def isaac_capture_config(snapshot, report, site, selected=None, layout=LAYOUT):
         }
     else:
         observations = json.loads(snapshot.read_text(encoding='utf-8'))
+    if site.get('workbench_profile') == bench.PROFILE:
+        _check_michelson_bench(site, report['components'], observations)
     by_marker = {row['marker_id']: (role, row) for role, row in report['components'].items() if 'marker_id' in row}
     order = tuple(selected or site.get('assembly_order', (22, 21, 3)))
     if len(set(order)) != len(order) or any(str(marker) not in observations for marker in order):
@@ -414,7 +493,7 @@ def isaac_capture_config(snapshot, report, site, selected=None, layout=LAYOUT):
         body_xy = xy - rotation_xy(heading - yaw_in_body) @ tag_xy
         world_position = base.pos + world_from_base.apply([*(body_xy / 1000.), 0.])
         height_above_table = float(finite(spec['height_above_table_mm'], (), 'tag height above table')) / 1000.
-        body_z = base.pos[2] + height_above_table - STL.top_z
+        body_z = table_z + height_above_table - STL.top_z
         item['optical_center_world_m'][2] += body_z - targets[name][2, 3]
         world_position[2] = body_z
         world_rotation = world_from_base * Rotation.from_euler('z', heading - yaw_in_body, degrees=True)

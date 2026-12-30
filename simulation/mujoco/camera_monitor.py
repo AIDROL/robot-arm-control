@@ -18,12 +18,12 @@ PAGE = '''<!doctype html><meta charset="utf-8"><title>机械臂相机监看</tit
 <style>body{margin:20px;background:#111820;color:#e4edf4;font:16px system-ui}
 header{display:flex;justify-content:space-between;align-items:center}h1{font-size:22px}
 main{max-width:1000px}section{background:#202b36;padding:12px;border-radius:8px}
-h2{font-size:16px;margin:0 0 10px}img{width:100%;display:block;aspect-ratio:16/9;object-fit:contain;background:#000}
+h2{font-size:16px;margin:0 0 10px}img{width:100%;display:block;height:auto;object-fit:contain;background:#000}
 p{color:#aebdcc}button{padding:8px 14px}#state{color:#8de4b1}</style>
 <header><h1>机械臂 · 实时相机</h1><button id="toggle">暂停画面</button></header>
 <p id="state">等待第一帧…</p><main></main>
-<p>预览 640 × 360；定位仍使用原始分辨率。深度：近处蓝色，远处红色，黑色为无效或超出显示范围；显示范围 0.28–1.0 m。
-检测使用原始分辨率，角点 0–3、ID 和 PnP 坐标轴仅供显示；SIM calibration 为仿真配置，非实机标定。
+<p>预览按传感器宽高比缩放至 640 像素宽。深度：近处蓝色，远处红色，黑色为无效或超出显示范围；显示范围 0.28–1.0 m。
+检测使用原始分辨率，角点 0–3、ID 和 PnP 坐标轴仅供显示；海康仿真按给定内参及畸变生成原图，安装姿态仍为估计值。
 深度窗口复用同帧 RGB 的角点。末端相机为理想 RGB-D 代理。任务结束后画面静止属于正常状态，页面不会重播录像。</p>
 <script>
 const allCameras=[['global_a','全局相机 A · RGB'],['global_b','全局相机 B · RGB'],
@@ -58,7 +58,7 @@ class CameraMonitor:
         old = model.vis.global_.offwidth, model.vis.global_.offheight
         try:
             model.vis.global_.offwidth, model.vis.global_.offheight = 1280, 720
-            self.renderer = mujoco.Renderer(model, width=1280, height=720)
+            self.renderer = mujoco.Renderer(model, width=1280, height=720, max_geom=3000)
         finally:
             model.vis.global_.offwidth, model.vis.global_.offheight = old
         self.global_renderer = None
@@ -102,6 +102,8 @@ class CameraMonitor:
         print(f'Live camera monitor: {self.url}', flush=True)
         if open_browser:
             for camera in ('global_a', 'global_b', 'wrist_rgb', 'wrist_depth', 'fat_rgb'):
+                if not camera.startswith('wrist_') and mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, camera) < 0:
+                    continue
                 webbrowser.open_new(self.url + '?camera=' + camera)
         self.player = None
 
@@ -120,23 +122,25 @@ class CameraMonitor:
         from . import global_camera as vision
         from .vision_overlay import annotate
         if self.global_renderer is None:
-            self.global_renderer = mujoco.Renderer(model,width=vision.WIDTH,height=vision.HEIGHT)
+            width, height = vision.resolution(model)
+            self.global_renderer = mujoco.Renderer(model, width=width, height=height, max_geom=3000)
         detection_status = {}
+        markers = vision.bench_markers(model)
+        edges = {i: edge for i, (edge, _) in markers.items()} if markers else None
         self.renderer.disable_depth_rendering()
         for name in ('global_a', 'global_b', 'wrist_rgbd', 'fat_rgb'):
+            if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name) < 0:
+                continue
             renderer = self.global_renderer if name in vision.CAMERAS else self.renderer
-            near=model.vis.map.znear
-            try:
-                if name in vision.CAMERAS:model.vis.map.znear=max(near,.01)
-                renderer.update_scene(data, camera=name)
-                rgb = renderer.render().copy()
-            finally:
-                model.vis.map.znear=near
+            rgb = vision.render_rgb(renderer, data, name)
             key = 'wrist_rgb' if name == 'wrist_rgbd' else name
             K,_ = vision.calibration(model,data,name,rgb.shape[1],rgb.shape[0])
-            images[key],records = annotate(rgb,K,key)
-            detection_status[key]={'markers':records,'K':K.tolist(),
-                                   'calibration_source':'configured_simulation',
+            D = vision.distortion(model, name)
+            preview = (640, round(640 * rgb.shape[0] / rgb.shape[1]))
+            images[key],records = annotate(rgb, K, key, size=preview, distortion=D, marker_edges=edges)
+            detection_status[key]={'markers':records, 'K':K.tolist(), 'distortion':D.tolist(),
+                                   'resolution':[rgb.shape[1], rgb.shape[0]],
+                                   'calibration_source':'1718.PNG' if np.any(D) else 'configured_simulation',
                                    'simulation_time':float(data.time)}
             if name == 'wrist_rgbd':
                 wrist_rgb,wrist_K,wrist_records = rgb,K,records

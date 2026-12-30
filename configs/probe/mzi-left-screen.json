@@ -1,5 +1,6 @@
 {
   "schema_version": "hardware-problem-v1",
+  "workbench_profile": "wdit2012",
   "description": "USB MZI reflected across Base Y. Laser at negative X. Screen Near at positive X. All six movable.",
   "assembly_order": [
     1,

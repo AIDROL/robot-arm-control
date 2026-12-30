@@ -230,6 +230,19 @@ class CartesianController:
             self.joint_limits[index] = [-np.pi, np.pi]
         self.object_geoms = object_geoms if object_geoms is not None else scene.component_geom_map(model)
         self.table_geom = model.geom("workbench").id
+        self.gantry = scene.lab_workbench.GantryGuard(model)
+        if self.gantry.enabled and phases is None:
+            routed = []
+            start = self.start_position
+            for phase in self.phases:
+                if phase.label.endswith((': pregrasp', ': transfer', 'park above table')):
+                    corner = scene.lab_workbench.post_waypoint(start, phase.position)
+                    if corner is not None:
+                        routed.append(Phase(phase.label + ' via gantry', corner, phase.orientation,
+                                            phase.duration / 2, phase.grip))
+                routed.append(phase)
+                start = phase.position
+            self.phases = routed
         self.pad_geoms = {
             model.geom(f"{side}_finger_pad_{number}").id: side
             for side in ("left", "right") for number in (1, 2)
@@ -279,13 +292,19 @@ class CartesianController:
 
     def observe(self, state: mujoco.MjData) -> None:
         phase = self.phase
+        if not self.failed:
+            violation = self.gantry.violation(state)
+            if violation:
+                self.unsafe_contacts.append((state.time, phase.label, violation))
+                self.failed = f'Gantry clearance: {violation}'
+                self.hold_q = state.qpos[self.qpos_ids].copy()
         if self.done:
             self.park_min_tool_clearance = min(
                 self.park_min_tool_clearance,
                 float(state.site_xpos[self.site, 2] - scene.TABLE_Z),
             )
         active_name = phase.label.split(":", 1)[0]
-        transferring = phase.label.endswith(": transfer")
+        transferring = phase.label.endswith((': transfer', ': transfer via gantry'))
         if transferring:
             cube = state.xpos[self.model.body(active_name).id]
             self.transfer_min_height[active_name] = min(

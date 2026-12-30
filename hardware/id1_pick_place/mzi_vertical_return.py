@@ -11,13 +11,12 @@ from scipy.spatial.transform import Rotation
 
 import id1_task as bench
 import mzi_six as six
-from mzi_photo import stationary
+from mzi_photo import require_photo_clearance, stationary
 from mzi_sim_probe import _connection, _empty
 from arm.geometry import ArmError, transform, rotation_error
 from arm.joint_trace import JointTrace, CURRENT
 from arm.safety import cancellation_signal, require_authorization
 from arm.sim_batch import plan_stroke
-from arm.sim_clearance import _link_boxes
 from arm.sim_dispatch import compile_stroke, _rate_limits
 from arm.sim_joint import SimJointPlanner
 from arm.native_linear import require_default_ik
@@ -51,9 +50,7 @@ def review(arm):
     model=SimJointPlanner()
     m=arm.config.motion
     step=plan_stroke(model,q,start,goal,m,.020,.030)
-    for name,center,extent in _link_boxes(model,step.q_rad,step.tcp_m):
-        if np.min(center[:,2]-extent[:,2])<250.:
-            raise ArmError('PHOTO_LINK_CLEARANCE',name)
+    require_photo_clearance(model, step)
     def check(joints,pose):
         arm._check_chain_cancel()
         arm._joint_limits(joints)

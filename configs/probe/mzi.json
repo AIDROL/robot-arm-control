@@ -1,5 +1,6 @@
 {
   "schema_version": "hardware-problem-v1",
+  "workbench_profile": "wdit2012",
   "description": "MZI robot-base top tag targets, with ID02 initially at Near.",
   "assembly_order": [
     1,

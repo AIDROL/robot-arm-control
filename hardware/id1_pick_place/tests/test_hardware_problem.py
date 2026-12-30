@@ -19,6 +19,8 @@ def template():
 
 @pytest.fixture
 def confirmed(template):
+    # Generic schema exercise on an artificial 1 m row extending past the lab bench.
+    template.pop('workbench_profile', None)
     template.update(registration_status="confirmed", camera_crosscheck_verified=True)
     for column, i in enumerate(IDS):
         marker = template["markers"][str(i)]
